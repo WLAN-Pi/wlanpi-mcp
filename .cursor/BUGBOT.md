@@ -40,7 +40,7 @@ Today, `deploy-to-packagecloud.yml` builds and publishes to Packagecloud `wlanpi
 
 ## systemd and install paths
 
-The packaged unit runs as `wlanpi`, with `EnvironmentFile=/etc/wlanpi-mcp/config.env`, `Environment=PYTHONDONTWRITEBYTECODE=1`, and `ExecStart=/opt/wlanpi-mcp/bin/python -m wlanpi_mcp --transport streamable-http`. nginx (`install/etc/wlanpi-mcp/nginx/wlanpi-mcp.conf`) is the only public listener: TLS on 8767, proxy to `127.0.0.1:8768`. UFW opens `8767/tcp` only. `config.env` is mode `640`, owner `root:wlanpi`. Defaults live in `debian/postinst` and `install/etc/wlanpi-mcp/config.env.example`.
+The packaged unit runs as `wlanpi-mcp`, with `EnvironmentFile=/etc/wlanpi-mcp/config.env`, `Environment=PYTHONDONTWRITEBYTECODE=1`, and `ExecStart=/opt/wlanpi-mcp/bin/python -m wlanpi_mcp --transport streamable-http`. nginx (`install/etc/wlanpi-mcp/nginx/wlanpi-mcp.conf`) is the only public listener: TLS on 8767, proxy to `127.0.0.1:8768`. UFW opens `8767/tcp` only. `config.env` is mode `640`, owner `root:wlanpi-mcp`. Defaults live in `debian/postinst` and `install/etc/wlanpi-mcp/config.env.example`.
 
 - Flag the daemon binding `0.0.0.0`, port 8766, or port 8767. 8767 belongs to nginx. 8766 was the removed plaintext listener. Defaults stay `WLANPI_MCP_HOST=127.0.0.1` and `WLANPI_MCP_PORT=8768`.
 - Flag a plaintext listener, a UFW port other than `8767/tcp`, or an nginx site that drops `Host`, `X-Real-IP`, `X-Forwarded-For`, or `X-Forwarded-Proto`.

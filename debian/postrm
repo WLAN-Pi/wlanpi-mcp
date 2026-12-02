@@ -4,6 +4,12 @@ set -e
 case "$1" in
     purge)
         rm -rf /etc/wlanpi-mcp
+        if command -v deluser >/dev/null 2>&1; then
+            deluser --system --quiet wlanpi-mcp || true
+        fi
+        if command -v delgroup >/dev/null 2>&1; then
+            delgroup --system --only-if-empty --quiet wlanpi-mcp || true
+        fi
     ;;
 
     remove)

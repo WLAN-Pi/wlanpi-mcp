@@ -6,6 +6,15 @@ CONFIG_FILE=$CONFIG_DIR/config.env
 
 case "$1" in
     configure)
+        # Create dedicated system user and group (no login shell, no home dir).
+        if ! getent passwd wlanpi-mcp >/dev/null 2>&1; then
+            adduser --system --group --no-create-home \
+                --home /nonexistent \
+                --shell /usr/sbin/nologin \
+                --comment "WLAN Pi MCP Server" \
+                --quiet wlanpi-mcp
+        fi
+
         # Create config directory if needed
         mkdir -p "$CONFIG_DIR"
 
@@ -49,7 +58,14 @@ EOF
         fi
 
         chmod 640 "$CONFIG_FILE"
-        chown root:wlanpi "$CONFIG_FILE" 2>/dev/null || true
+        chown root:wlanpi-mcp "$CONFIG_FILE"
+
+        # Upgrade path: migrate the capture dir from the old wlanpi user so the
+        # daemon can keep writing captures without waiting for a reboot.
+        if [ -d /tmp/wlanpi-mcp ] && [ ! -L /tmp/wlanpi-mcp ]; then
+            chown -R -h wlanpi-mcp:wlanpi-mcp /tmp/wlanpi-mcp
+            chmod 0750 /tmp/wlanpi-mcp
+        fi
 
         # Open the MCP port in UFW via the shipped application profile
         # (/etc/ufw/applications.d/wlanpi-mcp). The setup script installs the
