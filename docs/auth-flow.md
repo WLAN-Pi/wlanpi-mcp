@@ -134,6 +134,17 @@ Static JWTs minted with `sudo getjwt <device_id>` remain supported unchanged:
 
 `create_http_app()` configures streamable HTTP on `/mcp` with `stateless_http=True` and `json_response=True`. Every `POST /mcp` is self-contained with no server-side MCP session, avoiding stranded clients after daemon restarts or idle gaps. `BearerTokenMiddleware` still publishes a `sha256(token)` principal on `scope["user"]` so session binding holds if stateful mode is ever enabled.
 
+## Tested client versions
+
+Client discovery, DCR payloads, callback shapes, and TLS trust environment variables were empirically verified against a local HTTPS mock server with these pinned versions:
+
+| Client | Runtime | Callback redirect shape | DCR compatibility | TLS trust env vars |
+|---|---|---|---|---|
+| `mcp-remote@0.17.2` | Node `v22.22.1` | `http://localhost:<port>/oauth/callback` on macOS and Linux (`http://127.0.0.1:<port>/oauth/callback` on Windows); deterministic hash-derived port in `3335..49150` (probes up to 8 consecutive ports; callback server binds `127.0.0.1`) | Sends `token_endpoint_auth_method: "none"` and `scope: "wlanpi"` (read from PRM `scopes_supported`); extra RFC 7591 fields safely ignored; stores tokens in `~/.mcp-auth/mcp-remote-v1/` (`0600` files) | `NODE_EXTRA_CA_CERTS` |
+| `opencode v2.4.3` | `Bun v1.4.4` | Registers both `http://127.0.0.1:<port>/callback` and `http://localhost:<port>/callback` on an ephemeral port | Sends `token_endpoint_auth_method: "none"` and `scope: "wlanpi"`; both loopback URIs accepted by core DCR; set `"oauth": false` on static-header entries to disable OAuth auto-detection | `NODE_EXTRA_CA_CERTS` and `SSL_CERT_FILE` (both empirically confirmed under Bun) |
+
+End-to-end browser login and consent (Chrome, Firefox, Safari), silent refresh after an MCP edge HTTP `401`, refresh-token retention across an HTTP `503` reboot or NTP-unset window, and Windows `.local` mDNS resolution remain hardware-pending until verified against a live WLAN Pi device.
+
 ## Recorded phase-1 deviations
 
 Five deliberate deviations from standard OAuth/MCP recommendations are accepted in phase 1 (documented in the implementation plan, section 9):
