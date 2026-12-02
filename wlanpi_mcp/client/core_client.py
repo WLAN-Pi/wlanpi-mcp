@@ -1,16 +1,24 @@
 """Async HTTP client for the wlanpi-core API, forwarding the client's JWT."""
 
+import asyncio
 import json
 import logging
 import ssl
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 import httpx
 from mcp.server.mcpserver.exceptions import ResourceError, ToolError
 
 from wlanpi_mcp.auth.token_context import get_token
 from wlanpi_mcp.config import Settings
+from wlanpi_mcp.oauth import (
+    CredentialStore,
+    OAuthError,
+    StoredCredentials,
+    refresh_credentials,
+)
 
 log = logging.getLogger(__name__)
 
@@ -18,6 +26,8 @@ _client: Optional["CoreClient"] = None
 
 #: Cap on a non-JSON error body quoted back (e.g. an nginx HTML error page).
 _MAX_TEXT_DETAIL = 500
+#: Refresh stored stdio OAuth access tokens when fewer than this many seconds remain.
+OAUTH_REFRESH_MARGIN_S = 60.0
 
 
 class CoreAPIError(httpx.HTTPStatusError, ToolError, ResourceError):
@@ -99,8 +109,16 @@ class CoreClient:
     it — this server never mints or verifies tokens itself.
     """
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        credential_store: CredentialStore | None = None,
+    ) -> None:
         self._settings = settings
+        self._store = (
+            credential_store if credential_store is not None else CredentialStore()
+        )
+        self._refresh_lock = asyncio.Lock()
         ca = settings.WLANPI_CORE_CA
         verify: ssl.SSLContext | bool = (
             ssl.create_default_context(cafile=ca) if ca and Path(ca).is_file() else True
@@ -142,26 +160,92 @@ class CoreClient:
         """Send a DELETE request to the given wlanpi-core path."""
         return await self._request("DELETE", path, **kwargs)
 
+    def _oauth_issuer(self) -> str:
+        parsed = urlsplit(self._settings.WLANPI_CORE_URL)
+        host = parsed.hostname or "localhost"
+        host_part = f"[{host}]" if ":" in host else host
+        return f"https://{host_part}"
+
+    def _ca_bundle(self) -> str | None:
+        ca = self._settings.WLANPI_CORE_CA
+        return ca if ca and Path(ca).is_file() else None
+
     def current_token(self) -> str:
         """
         Return the wlanpi-core token for this request, by the same rule as REST calls.
 
-        Public so non-HTTP core transports (the capture WebSocket, which sends
-        the token in its first message) reuse this resolution instead of
-        duplicating it. Raises MissingTokenError (a RuntimeError) when no token
-        is available.
+        Precedence: request contextvar (HTTP mode) > stored OAuth credentials
+        (stdio mode) > ``WLANPI_CORE_TOKEN``. Public so non-HTTP core
+        transports (the capture WebSocket, which sends the token in its first
+        message) reuse this resolution instead of duplicating it. Raises
+        MissingTokenError (a RuntimeError) when no token is available.
         """
         return self._current_token()
 
     def _current_token(self) -> str:
-        token = get_token() or self._settings.WLANPI_CORE_TOKEN
-        if not token:
-            raise MissingTokenError(
-                "No wlanpi-core token available. Connect with "
-                "'Authorization: Bearer <token>' (HTTP) or set WLANPI_CORE_TOKEN "
-                "(stdio). Tokens are issued by wlanpi-core at /api/v1/auth/token."
+        http_token = get_token()
+        if http_token:
+            return http_token
+        stored = self._store.load(self._oauth_issuer())
+        if stored is not None:
+            return stored.access_token
+        if self._settings.WLANPI_CORE_TOKEN:
+            return self._settings.WLANPI_CORE_TOKEN
+        raise MissingTokenError(
+            "No wlanpi-core token available. Connect with "
+            "'Authorization: Bearer <token>' (HTTP), run 'wlanpi-mcp login' "
+            "(stdio OAuth), or set WLANPI_CORE_TOKEN (stdio)."
+        )
+
+    async def _refresh_stored_credentials(
+        self, stale_access_token: str | None = None
+    ) -> StoredCredentials:
+        issuer = self._oauth_issuer()
+        async with self._refresh_lock:
+            current = self._store.load(issuer)
+            if (
+                current is not None
+                and stale_access_token is not None
+                and current.access_token != stale_access_token
+                and not current.is_expiring(margin_seconds=OAUTH_REFRESH_MARGIN_S)
+            ):
+                return current
+            return await refresh_credentials(
+                issuer,
+                store=self._store,
+                ca_bundle=self._ca_bundle(),
             )
-        return token
+
+    async def _resolve_token_async(self) -> tuple[str, bool]:
+        """Resolve ``(token, from_oauth_store)`` with proactive stdio refresh."""
+        http_token = get_token()
+        if http_token:
+            return http_token, False
+
+        stored = self._store.load(self._oauth_issuer())
+        if stored is not None:
+            if stored.is_expiring(margin_seconds=OAUTH_REFRESH_MARGIN_S):
+                try:
+                    stored = await self._refresh_stored_credentials(
+                        stale_access_token=stored.access_token
+                    )
+                except OAuthError as exc:
+                    if not self._settings.WLANPI_CORE_TOKEN:
+                        raise MissingTokenError(
+                            f"Stored OAuth credentials could not be refreshed ({exc}). "
+                            "Run 'wlanpi-mcp login' to sign in again."
+                        ) from exc
+                    return self._settings.WLANPI_CORE_TOKEN, False
+            return stored.access_token, True
+
+        if self._settings.WLANPI_CORE_TOKEN:
+            return self._settings.WLANPI_CORE_TOKEN, False
+
+        raise MissingTokenError(
+            "No wlanpi-core token available. Connect with "
+            "'Authorization: Bearer <token>' (HTTP), run 'wlanpi-mcp login' "
+            "(stdio OAuth), or set WLANPI_CORE_TOKEN (stdio)."
+        )
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
         response = await self._send(method, path, **kwargs)
@@ -173,13 +257,15 @@ class CoreClient:
                 f"that is not JSON: {exc}"
             ) from exc
 
-    async def _send(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+    async def _dispatch_once(
+        self, method: str, path: str, token: str, **kwargs: Any
+    ) -> httpx.Response:
         headers = {
             **kwargs.get("headers", {}),
-            "Authorization": f"Bearer {self._current_token()}",
+            "Authorization": f"Bearer {token}",
         }
         try:
-            response = await self._http.request(
+            return await self._http.request(
                 method, path, **{**kwargs, "headers": headers}
             )
         except httpx.TransportError as exc:
@@ -189,6 +275,21 @@ class CoreClient:
             else:
                 message = f"wlanpi-core unreachable: {what}"
             raise CoreUnavailableError(message) from exc
+
+    async def _send(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        token, from_oauth = await self._resolve_token_async()
+        response = await self._dispatch_once(method, path, token, **kwargs)
+        if response.status_code == 401 and from_oauth:
+            # Stdio-only single refresh-on-401 (HTTP mode never retries).
+            try:
+                refreshed = await self._refresh_stored_credentials(
+                    stale_access_token=token
+                )
+            except OAuthError:
+                raise CoreAPIError(response) from None
+            response = await self._dispatch_once(
+                method, path, refreshed.access_token, **kwargs
+            )
         if not response.is_success:
             raise CoreAPIError(response)
         return response
