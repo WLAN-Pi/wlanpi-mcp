@@ -3,9 +3,13 @@
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
 
 from wlanpi_mcp.__version__ import __version__
 from wlanpi_mcp.client.core_client import CoreClient
+from wlanpi_mcp.config import Settings, get_settings
 from wlanpi_mcp.prompts import diagnostics
 from wlanpi_mcp.resources import bluetooth as bt_res
 from wlanpi_mcp.resources import device, services
@@ -84,9 +88,9 @@ def create_server(client: CoreClient) -> MCPServer:
     return mcp
 
 
-def create_http_app(mcp: MCPServer) -> Starlette:
+def create_http_app(mcp: MCPServer, settings: Settings | None = None) -> Starlette:
     """Build the streamable HTTP ASGI app with the daemon's transport settings."""
-    return mcp.streamable_http_app(
+    app = mcp.streamable_http_app(
         # Streamable HTTP, stateless, on /mcp. Stateless means every POST is a
         # complete exchange with no server-side session: a client that
         # reconnects after a daemon restart or an idle gap cannot strand
@@ -103,9 +107,36 @@ def create_http_app(mcp: MCPServer) -> Starlette:
         # client's real Host header (e.g. 10.254.102.51:8767). MCPServer would
         # otherwise auto-enable DNS rebinding protection for a loopback bind
         # and answer every /mcp request with 421 Misdirected Request. The
-        # Bearer JWT gate in middleware/bearer_token.py is what protects the
-        # transport: a rebinding page in a browser cannot attach that header.
+        # Bearer JWT gate and Origin check in middleware/bearer_token.py
+        # protect the transport instead.
         transport_security=TransportSecuritySettings(
             enable_dns_rebinding_protection=False
         ),
     )
+
+    async def protected_resource_metadata(_request: Request) -> JSONResponse:
+        cfg = settings if settings is not None else get_settings()
+        return JSONResponse(
+            {
+                "resource": cfg.mcp_resource_url,
+                "authorization_servers": [cfg.oauth_issuer],
+                "bearer_methods_supported": ["header"],
+                "scopes_supported": ["wlanpi"],
+            }
+        )
+
+    app.routes.extend(
+        [
+            Route(
+                "/.well-known/oauth-protected-resource/mcp",
+                protected_resource_metadata,
+                methods=["GET"],
+            ),
+            Route(
+                "/.well-known/oauth-protected-resource",
+                protected_resource_metadata,
+                methods=["GET"],
+            ),
+        ]
+    )
+    return app

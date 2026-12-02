@@ -13,11 +13,12 @@ from wlanpi_mcp.middleware.bearer_token import BearerTokenMiddleware
 from wlanpi_mcp.resources import device as device_resources
 from wlanpi_mcp.server import create_http_app, create_server
 
-# What the daemon sees through the nginx front: the client's real Host and
-# Origin are forwarded verbatim (proxy_set_header Host $http_host), so the
-# loopback-only daemon must accept LAN addresses and hostnames, with or without a port.
+# What the daemon sees through the nginx front: the client's real Host is
+# forwarded verbatim (proxy_set_header Host $http_host), so the loopback-only
+# daemon must accept LAN addresses and hostnames, with or without a port.
+# Non-browser MCP clients omit Origin; Origin enforcement is tested separately.
 FORWARDED_HEADERS = [
-    {"Host": "10.254.102.51:8767", "Origin": "https://10.254.102.51:8767"},
+    {"Host": "10.254.102.51:8767"},
     {"Host": "10.254.102.51"},
     {"Host": "wlanpi-9be.local:8767"},
 ]
@@ -68,7 +69,7 @@ def mcp(core):
 
 
 @asynccontextmanager
-async def _serve(mcp):
+async def _serve(mcp, settings=None):
     """Yield an httpx client bound to the assembled app, with its lifespan running.
 
     httpx's ASGITransport does not run the app lifespan, which is where the
@@ -77,8 +78,8 @@ async def _serve(mcp):
     task group must be entered and exited in the same task, and pytest-asyncio
     tears async-generator fixtures down elsewhere.
     """
-    app = create_http_app(mcp)
-    app.add_middleware(BearerTokenMiddleware)
+    app = create_http_app(mcp, settings=settings)
+    app.add_middleware(BearerTokenMiddleware, settings=settings)
     transport = httpx.ASGITransport(app=app)
     async with mcp.session_manager.run():
         async with httpx.AsyncClient(
@@ -578,3 +579,52 @@ async def test_pcap_download_link_sanitises_forwarded_headers(
         args = shlex.split(result["curl"])
         assert args[0] == "curl" and "g" in args[1]
         assert args[-1] == result["download_url"]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/.well-known/oauth-protected-resource/mcp",
+        "/.well-known/oauth-protected-resource",
+    ],
+)
+async def test_protected_resource_metadata_served_without_token(mcp, path):
+    from wlanpi_mcp.config import Settings
+
+    cfg = Settings(
+        _env_file=None,
+        WLANPI_OAUTH_ISSUER="https://wlanpi-9be.local",
+        WLANPI_MCP_RESOURCE_URL="https://wlanpi-9be.local:8767/mcp",
+    )
+    async with _serve(mcp, settings=cfg) as http:
+        response = await http.get(path)
+        gated = await http.post("/mcp", json=_initialize(), headers=MCP_HEADERS)
+    assert response.status_code == 200
+    assert response.json() == {
+        "resource": "https://wlanpi-9be.local:8767/mcp",
+        "authorization_servers": ["https://wlanpi-9be.local"],
+        "bearer_methods_supported": ["header"],
+        "scopes_supported": ["wlanpi"],
+    }
+    assert gated.status_code == 401
+    assert (
+        gated.headers["www-authenticate"]
+        == 'Bearer resource_metadata="https://wlanpi-9be.local:8767/.well-known/oauth-protected-resource/mcp"'
+    )
+
+
+async def test_mcp_rejects_evil_origin_in_assembled_app(mcp):
+    from wlanpi_mcp.config import Settings
+
+    cfg = Settings(_env_file=None)
+    async with _serve(mcp, settings=cfg) as http:
+        response = await http.post(
+            "/mcp",
+            json=_initialize(),
+            headers={
+                "Authorization": "Bearer core.jwt.abc123",
+                "Origin": "https://evil.example",
+                **MCP_HEADERS,
+            },
+        )
+    assert response.status_code == 403

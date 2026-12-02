@@ -1,6 +1,25 @@
 """Server configuration via pydantic settings loaded from the config file."""
 
+import socket
+from pathlib import Path
+from urllib.parse import urlsplit
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_ETH0_ADDRESS_PATH = Path("/sys/class/net/eth0/address")
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+def default_device_fqdn() -> str:
+    """Return ``wlanpi-<last3>.local`` from eth0 MAC, or ``<hostname>.local``."""
+    try:
+        mac = _ETH0_ADDRESS_PATH.read_text().strip().replace(":", "")
+        if len(mac) >= 3 and all(ch in _HEX_CHARS for ch in mac):
+            return f"wlanpi-{mac[-3:].lower()}.local"
+    except OSError:
+        pass
+    host = socket.gethostname().strip() or "wlanpi"
+    return host if host.endswith(".local") else f"{host}.local"
 
 
 class Settings(BaseSettings):
@@ -26,12 +45,54 @@ class Settings(BaseSettings):
     PCAP_CAPTURE_DIR: str = "/tmp/wlanpi-mcp/captures"
     # Ceiling on a single file capture's duration, in seconds.
     PCAP_MAX_DURATION_S: int = 3600
+    # Canonical OAuth 2.1 authorization server issuer (matches wlanpi-core's
+    # OAUTH_ISSUER). Empty defaults to https://<expected-hostname>.local.
+    WLANPI_OAUTH_ISSUER: str = ""
+    # Canonical MCP resource identifier (matches wlanpi-core's
+    # OAUTH_MCP_RESOURCE). Empty defaults to https://<expected-hostname>.local:8767/mcp.
+    WLANPI_MCP_RESOURCE_URL: str = ""
+    # Comma-separated browser Origin values permitted on /mcp. Empty denies
+    # all requests carrying an Origin header; non-browser clients omit Origin.
+    WLANPI_MCP_ALLOWED_ORIGINS: str = ""
 
     model_config = SettingsConfigDict(
         env_file="/etc/wlanpi-mcp/config.env",
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @property
+    def oauth_issuer(self) -> str:
+        """Return the configured OAuth issuer or the default device origin."""
+        configured = self.WLANPI_OAUTH_ISSUER.strip().rstrip("/")
+        if configured:
+            return configured
+        return f"https://{default_device_fqdn()}"
+
+    @property
+    def mcp_resource_url(self) -> str:
+        """Return the configured MCP resource URL or the default :8767/mcp URL."""
+        configured = self.WLANPI_MCP_RESOURCE_URL.strip().rstrip("/")
+        if configured:
+            return configured
+        return f"https://{default_device_fqdn()}:8767/mcp"
+
+    def allowed_origins(self) -> frozenset[str]:
+        """Return the set of explicitly permitted Origin header values for /mcp."""
+        return frozenset(
+            origin.strip()
+            for origin in self.WLANPI_MCP_ALLOWED_ORIGINS.split(",")
+            if origin.strip()
+        )
+
+    def protected_resource_metadata_url(self) -> str:
+        """Return the RFC 9728 path-aware metadata URL for the MCP resource."""
+        parsed = urlsplit(self.mcp_resource_url)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        path = parsed.path.rstrip("/")
+        if path:
+            return f"{origin}/.well-known/oauth-protected-resource{path}"
+        return f"{origin}/.well-known/oauth-protected-resource"
 
 
 def get_settings() -> Settings:
