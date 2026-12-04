@@ -74,8 +74,8 @@ def _run_http(mcp: MCPServer, settings: Settings, host: str, port: int) -> None:
     # its lifespan runs the session manager, which uvicorn drives. Every
     # request must present a wlanpi-core JWT, which is passed through to
     # wlanpi-core on API calls (validated there, not here).
-    http_app = create_http_app(mcp)
-    http_app.add_middleware(BearerTokenMiddleware)
+    http_app = create_http_app(mcp, settings=settings)
+    http_app.add_middleware(BearerTokenMiddleware, settings=settings)
 
     uvicorn.run(
         http_app,

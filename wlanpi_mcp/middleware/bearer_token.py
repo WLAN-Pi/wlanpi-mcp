@@ -11,11 +11,19 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from wlanpi_mcp.auth.token_context import current_request, current_token
+from wlanpi_mcp.config import Settings, get_settings
 
 #: Path prefixes served without a Bearer token because the route itself checks
 #: a one-time ticket (tools/capture_file.py DOWNLOAD_PREFIX,
 #: tools/profiler_reports.py REPORT_PREFIX). Keep in sync.
 TICKET_PATH_PREFIXES = ("/pcap/", "/profiler-report/")
+
+#: Exact paths served without a Bearer token for RFC 9728 OAuth 2.0 Protected
+#: Resource Metadata discovery.
+PUBLIC_METADATA_PATHS = (
+    "/.well-known/oauth-protected-resource",
+    "/.well-known/oauth-protected-resource/mcp",
+)
 
 
 def _principal_for(token: str) -> AuthenticatedUser:
@@ -47,7 +55,7 @@ class BearerTokenMiddleware:
     Require a wlanpi-core JWT on every HTTP request and stash it in a contextvar.
 
     The JWT must arrive as 'Authorization: Bearer <token>' so CoreClient can
-    pass it through to wlanpi-core. The token is not validated here —
+    pass it through to wlanpi-core. The token is not validated here -
     wlanpi-core rejects bad tokens with a 401, which propagates back to the MCP
     client as a tool error.
 
@@ -61,36 +69,64 @@ class BearerTokenMiddleware:
     _principal_for).
     """
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, settings: Settings | None = None) -> None:
+        """Initialize the middleware with optional settings for OAuth metadata and origins."""
         self.app = app
+        self._settings = settings
+
+    def _current_settings(self) -> Settings:
+        return self._settings if self._settings is not None else get_settings()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        """Require a Bearer token on every HTTP request and stash it in the contextvar."""
+        """Enforce Origin checks on /mcp and require a Bearer token on protected routes."""
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
+        path = scope.get("path", "")
+
         # One-time download links carry no JWT: the route admits only a
-        # ticket minted by an authenticated tool call.
-        if scope.get("path", "").startswith(TICKET_PATH_PREFIXES):
+        # ticket minted by an authenticated tool call. RFC 9728 protected
+        # resource metadata is public by specification.
+        if path.startswith(TICKET_PATH_PREFIXES) or path in PUBLIC_METADATA_PATHS:
             await self.app(scope, receive, send)
             return
 
-        auth = Headers(scope=scope).get("authorization", "")
+        headers = Headers(scope=scope)
+        settings = self._current_settings()
+
+        # DNS-rebinding protection in the SDK stays off because the appliance
+        # answers to multiple host names; reject unexpected browser Origins on
+        # /mcp instead. Non-browser clients (mcp-remote, opencode, CLI) omit Origin.
+        if (path == "/mcp" or path.startswith("/mcp/")) and "origin" in headers:
+            origin = headers["origin"].strip()
+            if origin not in settings.allowed_origins():
+                response = JSONResponse(
+                    {"detail": "Origin not allowed."},
+                    status_code=403,
+                )
+                await response(scope, receive, send)
+                return
+
+        auth = headers.get("authorization", "")
         token = (
             auth.removeprefix("Bearer ").strip() if auth.startswith("Bearer ") else ""
         )
 
         if not token:
+            metadata_url = settings.protected_resource_metadata_url()
             response = JSONResponse(
                 {
                     "detail": (
                         "Missing Bearer token. Obtain a JWT from wlanpi-core "
-                        "(POST /api/v1/auth/token) and send it as "
+                        "(POST /api/v1/auth/token) or via OAuth and send it as "
                         "'Authorization: Bearer <token>'."
                     )
                 },
                 status_code=401,
+                headers={
+                    "WWW-Authenticate": f'Bearer resource_metadata="{metadata_url}"'
+                },
             )
             await response(scope, receive, send)
             return
