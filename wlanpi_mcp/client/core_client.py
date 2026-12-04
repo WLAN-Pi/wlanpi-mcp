@@ -9,7 +9,7 @@ from typing import Any, Optional
 import httpx
 from mcp.server.mcpserver.exceptions import ResourceError, ToolError
 
-from wlanpi_mcp.auth.token_context import get_token
+from wlanpi_mcp.auth.token_context import current_auth_state, get_token
 from wlanpi_mcp.config import Settings
 
 log = logging.getLogger(__name__)
@@ -190,5 +190,9 @@ class CoreClient:
                 message = f"wlanpi-core unreachable: {what}"
             raise CoreUnavailableError(message) from exc
         if not response.is_success:
+            if response.status_code == 401:
+                auth_state = current_auth_state.get()
+                if auth_state is not None:
+                    auth_state.mark_invalid()
             raise CoreAPIError(response)
         return response

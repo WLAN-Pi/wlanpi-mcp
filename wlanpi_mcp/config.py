@@ -61,6 +61,8 @@ class Settings(BaseSettings):
     # Comma-separated browser Origin values permitted on /mcp. Empty denies
     # all requests carrying an Origin header; non-browser clients omit Origin.
     WLANPI_MCP_ALLOWED_ORIGINS: str = ""
+    # Accept legacy wlanpi-core JWTs that carry no 'aud' claim (compat default on).
+    WLANPI_MCP_ACCEPT_LEGACY_TOKENS: bool = True
 
     model_config = SettingsConfigDict(
         env_file=DEFAULT_ENV_FILE,
