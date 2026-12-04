@@ -1,13 +1,17 @@
+import time
+
 import httpx
 import pytest
 import respx
 
+from wlanpi_mcp.auth.token_context import current_token
 from wlanpi_mcp.client.core_client import (
     CoreAPIError,
     CoreBadResponseError,
     CoreClient,
     CoreUnavailableError,
 )
+from wlanpi_mcp.oauth import CredentialStore, StoredCredentials
 
 
 @respx.mock
@@ -144,3 +148,205 @@ async def test_read_timeout_says_core_did_not_answer(client):
         await client.get("/api/v1/x")
     assert "did not answer in time (ReadTimeout)" in str(info.value)
     assert isinstance(info.value, httpx.TransportError)
+
+
+# --- MCP-4: stdio OAuth precedence and refresh -----------------------------
+
+_STDIO_ISSUER = "https://localhost"
+_STDIO_METADATA_URL = f"{_STDIO_ISSUER}/.well-known/oauth-authorization-server"
+_STDIO_TOKEN_URL = f"{_STDIO_ISSUER}/oauth/token"
+_STDIO_METADATA = {
+    "issuer": _STDIO_ISSUER,
+    "authorization_endpoint": f"{_STDIO_ISSUER}/oauth/authorize",
+    "token_endpoint": _STDIO_TOKEN_URL,
+    "code_challenge_methods_supported": ["S256"],
+}
+
+
+@respx.mock
+async def test_token_precedence_contextvar_over_oauth_over_static(settings, tmp_path):
+    store = CredentialStore(tmp_path / "credentials.json")
+    store.save(
+        StoredCredentials(
+            issuer=_STDIO_ISSUER,
+            access_token="oauth.access.token",
+            refresh_token="oauth.refresh.1",
+            expires_at=time.time() + 3600,
+        )
+    )
+    settings.WLANPI_CORE_TOKEN = "static.env.token"
+    core = CoreClient(settings, credential_store=store)
+    route = respx.get("https://localhost:31415/api/v1/system/device/info").mock(
+        return_value=httpx.Response(200, json={"ok": True})
+    )
+
+    # Stdio mode: stored OAuth beats WLANPI_CORE_TOKEN.
+    await core.get("/api/v1/system/device/info")
+    assert (
+        route.calls[0].request.headers["Authorization"] == "Bearer oauth.access.token"
+    )
+
+    # HTTP mode: request contextvar beats stored OAuth.
+    tok = current_token.set("http.context.token")
+    try:
+        await core.get("/api/v1/system/device/info")
+    finally:
+        current_token.reset(tok)
+    assert (
+        route.calls[1].request.headers["Authorization"] == "Bearer http.context.token"
+    )
+
+
+@respx.mock
+async def test_http_mode_never_retries_on_401_even_with_stored_oauth(
+    settings, tmp_path
+):
+    store = CredentialStore(tmp_path / "credentials.json")
+    store.save(
+        StoredCredentials(
+            issuer=_STDIO_ISSUER,
+            access_token="oauth.access.token",
+            refresh_token="oauth.refresh.1",
+            expires_at=time.time() + 3600,
+        )
+    )
+    core = CoreClient(settings, credential_store=store)
+    api_route = respx.get("https://localhost:31415/api/v1/system/device/info").mock(
+        return_value=httpx.Response(401, json={"detail": "revoked"})
+    )
+    token_route = respx.post(_STDIO_TOKEN_URL).mock(
+        return_value=httpx.Response(200, json={})
+    )
+
+    tok = current_token.set("http.revoked.token")
+    try:
+        with pytest.raises(CoreAPIError) as exc_info:
+            await core.get("/api/v1/system/device/info")
+    finally:
+        current_token.reset(tok)
+
+    assert exc_info.value.status_code == 401
+    assert api_route.call_count == 1
+    assert token_route.call_count == 0
+
+
+@respx.mock
+async def test_stdio_proactive_refresh_when_under_60s_remaining(settings, tmp_path):
+    store = CredentialStore(tmp_path / "credentials.json")
+    store.save(
+        StoredCredentials(
+            issuer=_STDIO_ISSUER,
+            access_token="expiring.access.token",
+            refresh_token="refresh.1",
+            expires_at=time.time() + 30,
+        )
+    )
+    core = CoreClient(settings, credential_store=store)
+    respx.get(_STDIO_METADATA_URL).mock(
+        return_value=httpx.Response(200, json=_STDIO_METADATA)
+    )
+    token_route = respx.post(_STDIO_TOKEN_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "access_token": "fresh.access.token",
+                "refresh_token": "refresh.2",
+                "expires_in": 3600,
+            },
+        )
+    )
+    api_route = respx.get("https://localhost:31415/api/v1/system/device/info").mock(
+        return_value=httpx.Response(200, json={"ok": True})
+    )
+
+    result = await core.get("/api/v1/system/device/info")
+    assert result == {"ok": True}
+    assert token_route.call_count == 1
+    assert api_route.call_count == 1
+    assert (
+        api_route.calls[0].request.headers["Authorization"]
+        == "Bearer fresh.access.token"
+    )
+    assert store.load(_STDIO_ISSUER).refresh_token == "refresh.2"
+
+
+@respx.mock
+async def test_stdio_refresh_on_401_retries_exactly_once(settings, tmp_path):
+    store = CredentialStore(tmp_path / "credentials.json")
+    store.save(
+        StoredCredentials(
+            issuer=_STDIO_ISSUER,
+            access_token="stale.access.token",
+            refresh_token="refresh.1",
+            expires_at=time.time() + 3600,
+        )
+    )
+    core = CoreClient(settings, credential_store=store)
+    respx.get(_STDIO_METADATA_URL).mock(
+        return_value=httpx.Response(200, json=_STDIO_METADATA)
+    )
+    token_route = respx.post(_STDIO_TOKEN_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "access_token": "refreshed.access.token",
+                "refresh_token": "refresh.2",
+                "expires_in": 3600,
+            },
+        )
+    )
+    api_route = respx.get("https://localhost:31415/api/v1/system/device/info").mock(
+        side_effect=[
+            httpx.Response(401, json={"detail": "expired"}),
+            httpx.Response(200, json={"ok": True}),
+        ]
+    )
+
+    result = await core.get("/api/v1/system/device/info")
+    assert result == {"ok": True}
+    assert token_route.call_count == 1
+    assert api_route.call_count == 2
+    assert (
+        api_route.calls[0].request.headers["Authorization"]
+        == "Bearer stale.access.token"
+    )
+    assert (
+        api_route.calls[1].request.headers["Authorization"]
+        == "Bearer refreshed.access.token"
+    )
+
+
+@respx.mock
+async def test_stdio_refresh_on_401_does_not_loop_if_retry_also_401(settings, tmp_path):
+    store = CredentialStore(tmp_path / "credentials.json")
+    store.save(
+        StoredCredentials(
+            issuer=_STDIO_ISSUER,
+            access_token="stale.access.token",
+            refresh_token="refresh.1",
+            expires_at=time.time() + 3600,
+        )
+    )
+    core = CoreClient(settings, credential_store=store)
+    respx.get(_STDIO_METADATA_URL).mock(
+        return_value=httpx.Response(200, json=_STDIO_METADATA)
+    )
+    token_route = respx.post(_STDIO_TOKEN_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "access_token": "still.bad.token",
+                "refresh_token": "refresh.2",
+                "expires_in": 3600,
+            },
+        )
+    )
+    api_route = respx.get("https://localhost:31415/api/v1/system/device/info").mock(
+        return_value=httpx.Response(401, json={"detail": "unauthorized"})
+    )
+
+    with pytest.raises(CoreAPIError) as exc_info:
+        await core.get("/api/v1/system/device/info")
+    assert exc_info.value.status_code == 401
+    assert token_route.call_count == 1
+    assert api_route.call_count == 2
