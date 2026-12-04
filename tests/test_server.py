@@ -13,11 +13,12 @@ from wlanpi_mcp.middleware.bearer_token import BearerTokenMiddleware
 from wlanpi_mcp.resources import device as device_resources
 from wlanpi_mcp.server import create_http_app, create_server
 
-# What the daemon sees through the nginx front: the client's real Host and
-# Origin are forwarded verbatim (proxy_set_header Host $http_host), so the
-# loopback-only daemon must accept LAN addresses and hostnames, with or without a port.
+# What the daemon sees through the nginx front: the client's real Host is
+# forwarded verbatim (proxy_set_header Host $http_host), so the loopback-only
+# daemon must accept LAN addresses and hostnames, with or without a port.
+# Non-browser MCP clients omit Origin; Origin enforcement is tested separately.
 FORWARDED_HEADERS = [
-    {"Host": "10.254.102.51:8767", "Origin": "https://10.254.102.51:8767"},
+    {"Host": "10.254.102.51:8767"},
     {"Host": "10.254.102.51"},
     {"Host": "wlanpi-9be.local:8767"},
 ]
@@ -30,6 +31,27 @@ MCP_HEADERS = {
 }
 
 DEVICE_INFO_URL = "https://localhost:31415/api/v1/system/device/info"
+WHOAMI_URL = "https://localhost:31415/api/v1/auth/whoami"
+DEFAULT_ISSUER = "https://wlanpi-9be.local"
+DEFAULT_RESOURCE = "https://wlanpi-9be.local:8767/mcp"
+DEFAULT_PRM = "https://wlanpi-9be.local:8767/.well-known/oauth-protected-resource/mcp"
+
+
+def _valid_whoami(
+    *, aud: list[str] | None = None, exp: float | None = None
+) -> httpx.Response:
+    import time
+
+    payload: dict[str, object] = {
+        "did": "oauth:test-client",
+        "usr": "wlanpi",
+        "cid": "test-client",
+        "scope": "wlanpi",
+        "exp": time.time() + 3600 if exp is None else exp,
+    }
+    if aud is not None:
+        payload["aud"] = aud
+    return httpx.Response(200, json=payload)
 
 
 def _initialize(request_id: int = 1) -> dict:
@@ -68,7 +90,7 @@ def mcp(core):
 
 
 @asynccontextmanager
-async def _serve(mcp):
+async def _serve(mcp, settings=None):
     """Yield an httpx client bound to the assembled app, with its lifespan running.
 
     httpx's ASGITransport does not run the app lifespan, which is where the
@@ -77,8 +99,19 @@ async def _serve(mcp):
     task group must be entered and exited in the same task, and pytest-asyncio
     tears async-generator fixtures down elsewhere.
     """
-    app = create_http_app(mcp)
-    app.add_middleware(BearerTokenMiddleware)
+    from wlanpi_mcp.config import Settings
+
+    cfg = (
+        settings
+        if settings is not None
+        else Settings(
+            _env_file=None,
+            WLANPI_OAUTH_ISSUER=DEFAULT_ISSUER,
+            WLANPI_MCP_RESOURCE_URL=DEFAULT_RESOURCE,
+        )
+    )
+    app = create_http_app(mcp, settings=cfg)
+    app.add_middleware(BearerTokenMiddleware, settings=cfg)
     transport = httpx.ASGITransport(app=app)
     async with mcp.session_manager.run():
         async with httpx.AsyncClient(
@@ -106,7 +139,9 @@ def test_transport_is_stateless_json_on_mcp_path(mcp):
 
 
 @pytest.mark.parametrize("headers", FORWARDED_HEADERS)
+@respx.mock
 async def test_mcp_accepts_forwarded_lan_host(mcp, headers):
+    respx.get(WHOAMI_URL).mock(return_value=_valid_whoami())
     async with _serve(mcp) as http:
         response = await http.post(
             "/mcp",
@@ -134,6 +169,7 @@ async def test_tool_call_without_initialize_forwards_bearer(mcp):
     # without re-sending initialize had every tools/call answered -32602.
     # Stateless mode has no handshake to miss, and the call's own Bearer is
     # what reaches wlanpi-core.
+    respx.get(WHOAMI_URL).mock(return_value=_valid_whoami())
     route = respx.get(DEVICE_INFO_URL).mock(
         return_value=httpx.Response(200, json={"hostname": "wlanpi-9be"})
     )
@@ -156,6 +192,7 @@ async def test_tool_call_without_initialize_forwards_bearer(mcp):
 async def test_each_request_carries_its_own_token(mcp):
     # Stateless replacement for the SSE session binding: with no session to
     # share, a request can only ever run with the token it carried itself.
+    respx.get(WHOAMI_URL).mock(return_value=_valid_whoami())
     route = respx.get(DEVICE_INFO_URL).mock(
         return_value=httpx.Response(200, json={"hostname": "wlanpi-9be"})
     )
@@ -189,6 +226,7 @@ async def test_concurrent_requests_keep_their_own_token(mcp):
         await asyncio.wait_for(both_arrived.wait(), 2)
         return httpx.Response(200, json={"hostname": request.headers["Authorization"]})
 
+    respx.get(WHOAMI_URL).mock(return_value=_valid_whoami())
     respx.get(DEVICE_INFO_URL).mock(side_effect=device_info)
     async with _serve(mcp) as http:
         responses = await asyncio.gather(
@@ -212,6 +250,7 @@ async def test_concurrent_requests_keep_their_own_token(mcp):
 async def test_modern_protocol_request_forwards_its_own_bearer(mcp):
     # 2026-07-28 requests carry no handshake and are routed by headers; they
     # take a different SDK path than the stateless 2025-era POSTs above.
+    respx.get(WHOAMI_URL).mock(return_value=_valid_whoami())
     route = respx.get(DEVICE_INFO_URL).mock(
         return_value=httpx.Response(200, json={"hostname": "wlanpi-9be"})
     )
@@ -242,6 +281,7 @@ async def test_modern_protocol_request_forwards_its_own_bearer(mcp):
 @respx.mock
 async def test_unreachable_core_reaches_the_client(mcp):
     # A transport failure must not collapse into a generic tool error.
+    respx.get(WHOAMI_URL).mock(return_value=_valid_whoami())
     respx.get(DEVICE_INFO_URL).mock(
         side_effect=httpx.ConnectError("[Errno 111] Connection refused")
     )
@@ -270,8 +310,8 @@ def _read_resource(uri: str, request_id: int = 2) -> dict:
     ("core_response", "expected"),
     [
         (
-            httpx.Response(401, json={"detail": "Invalid token"}),
-            ["401", "Invalid token"],
+            httpx.Response(403, json={"detail": "Forbidden"}),
+            ["403", "Forbidden"],
         ),
         (
             httpx.ConnectError("[Errno 111] Connection refused"),
@@ -286,6 +326,7 @@ async def test_core_error_reaches_a_resource_read(
     # mcp 2.x withholds the message of anything but a ResourceError from a
     # resources/read, so the core error classes are ResourceErrors too.
     monkeypatch.setattr(device_resources, "_cache", {})
+    respx.get(WHOAMI_URL).mock(return_value=_valid_whoami())
     route = respx.get(DEVICE_INFO_URL)
     if isinstance(core_response, Exception):
         route.mock(side_effect=core_response)
@@ -322,6 +363,7 @@ async def test_core_error_detail_reaches_the_client(mcp, status, body, expected)
         response = httpx.Response(status, text=body)
     else:
         response = httpx.Response(status, json=body)
+    respx.get(WHOAMI_URL).mock(return_value=_valid_whoami())
     respx.get(DEVICE_INFO_URL).mock(return_value=response)
     async with _serve(mcp) as http:
         reply = await http.post(
@@ -354,6 +396,7 @@ async def test_pcap_download_link_serves_the_file_once_without_a_jwt(
     data = b"\x0a\x0d\x0d\x0a" + bytes(range(256)) * 4
     pcap = tmp_path / "capture-20261003T120000-cap_e2e.pcapng"
     pcap.write_bytes(data)
+    respx.get(WHOAMI_URL).mock(return_value=_valid_whoami())
     respx.get(DEVICE_INFO_URL).mock(
         return_value=httpx.Response(200, json={"hostname": "wlanpi-9be"})
     )
@@ -431,6 +474,7 @@ async def test_profiler_report_links_serve_each_file_once_without_a_jwt(
     files_url = "https://localhost:31415/api/v1/profiler/files"
     stem = "clients/aa-bb-cc-dd-ee-ff/aa-bb-cc-dd-ee-ff_5GHz"
     modified = "2026-10-04T12:00:00Z"
+    respx.get(WHOAMI_URL).mock(return_value=_valid_whoami())
     respx.get(files_url).mock(
         return_value=httpx.Response(
             200,
@@ -490,8 +534,8 @@ async def test_profiler_report_links_serve_each_file_once_without_a_jwt(
 
         assert (await http.get(route)).status_code == 404
         assert (await http.get("/profiler-report/nope")).status_code == 404
-    # Every core call, the listing and each file, carried the caller's own JWT.
-    assert len(respx.calls) == 3
+    # Every core call (whoami, listing, and each file) carried the caller's own JWT.
+    assert len(respx.calls) == 4
     assert {c.request.headers["Authorization"] for c in respx.calls} == {
         "Bearer core.jwt.abc123"
     }
@@ -552,6 +596,7 @@ async def test_pcap_download_link_sanitises_forwarded_headers(
     monkeypatch.setattr(storage, "get_settings", lambda: settings)
     monkeypatch.setattr(capture_file, "get_settings", lambda: settings)
     (tmp_path / "capture-20261003T120000-cap_h.pcapng").write_bytes(b"x")
+    respx.get(WHOAMI_URL).mock(return_value=_valid_whoami())
     respx.get(DEVICE_INFO_URL).mock(return_value=httpx.Response(200, json={}))
     call = {
         "jsonrpc": "2.0",
@@ -578,3 +623,171 @@ async def test_pcap_download_link_sanitises_forwarded_headers(
         args = shlex.split(result["curl"])
         assert args[0] == "curl" and "g" in args[1]
         assert args[-1] == result["download_url"]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/.well-known/oauth-protected-resource/mcp",
+        "/.well-known/oauth-protected-resource",
+    ],
+)
+async def test_protected_resource_metadata_served_without_token(mcp, path):
+    from wlanpi_mcp.config import Settings
+
+    cfg = Settings(
+        _env_file=None,
+        WLANPI_OAUTH_ISSUER="https://wlanpi-9be.local",
+        WLANPI_MCP_RESOURCE_URL="https://wlanpi-9be.local:8767/mcp",
+    )
+    async with _serve(mcp, settings=cfg) as http:
+        response = await http.get(path)
+        gated = await http.post("/mcp", json=_initialize(), headers=MCP_HEADERS)
+    assert response.status_code == 200
+    assert response.json() == {
+        "resource": "https://wlanpi-9be.local:8767/mcp",
+        "authorization_servers": ["https://wlanpi-9be.local"],
+        "bearer_methods_supported": ["header"],
+        "scopes_supported": ["wlanpi"],
+    }
+    assert gated.status_code == 401
+    assert (
+        gated.headers["www-authenticate"]
+        == 'Bearer resource_metadata="https://wlanpi-9be.local:8767/.well-known/oauth-protected-resource/mcp"'
+    )
+
+
+async def test_mcp_rejects_evil_origin_in_assembled_app(mcp):
+    from wlanpi_mcp.config import Settings
+
+    cfg = Settings(_env_file=None)
+    async with _serve(mcp, settings=cfg) as http:
+        response = await http.post(
+            "/mcp",
+            json=_initialize(),
+            headers={
+                "Authorization": "Bearer core.jwt.abc123",
+                "Origin": "https://evil.example",
+                **MCP_HEADERS,
+            },
+        )
+    assert response.status_code == 403
+
+
+# --- MCP-1b: edge token validation and mid-request 401 conversion ----------
+
+
+def _list_tools(request_id: int = 1) -> dict:
+    return {"jsonrpc": "2.0", "id": request_id, "method": "tools/list", "params": {}}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [_list_tools(), _call_tool("get_device_info")],
+    ids=["tools/list", "tools/call"],
+)
+@respx.mock
+async def test_revoked_token_returns_http_401_on_mcp_dispatch(mcp, payload):
+    respx.get(WHOAMI_URL).mock(
+        return_value=httpx.Response(401, json={"detail": "revoked"})
+    )
+    async with _serve(mcp) as http:
+        response = await http.post(
+            "/mcp",
+            json=payload,
+            headers={"Authorization": "Bearer revoked.jwt", **MCP_HEADERS},
+        )
+    assert response.status_code == 401
+    assert (
+        response.headers["www-authenticate"]
+        == f'Bearer error="invalid_token", resource_metadata="{DEFAULT_PRM}"'
+    )
+
+
+@respx.mock
+async def test_mid_request_core_401_converts_to_http_401_and_evicts_cache(mcp):
+    # Token passes initial whoami validation (and is cached), then core rejects
+    # it with 401 during the tool's outbound call. Middleware must convert the
+    # pending 200 JSON-RPC response into HTTP 401 and evict the cache entry.
+    whoami = respx.get(WHOAMI_URL).mock(
+        side_effect=[
+            _valid_whoami(aud=[DEFAULT_RESOURCE]),
+            httpx.Response(401, json={"detail": "revoked"}),
+        ]
+    )
+    respx.get(DEVICE_INFO_URL).mock(
+        return_value=httpx.Response(401, json={"detail": "revoked"})
+    )
+    async with _serve(mcp) as http:
+        first = await http.post(
+            "/mcp",
+            json=_call_tool("get_device_info"),
+            headers={"Authorization": "Bearer soon-revoked", **MCP_HEADERS},
+        )
+        second = await http.post(
+            "/mcp",
+            json=_list_tools(),
+            headers={"Authorization": "Bearer soon-revoked", **MCP_HEADERS},
+        )
+    assert first.status_code == 401
+    assert (
+        first.headers["www-authenticate"]
+        == f'Bearer error="invalid_token", resource_metadata="{DEFAULT_PRM}"'
+    )
+    assert second.status_code == 401
+    assert whoami.call_count == 2
+
+
+@respx.mock
+async def test_valid_token_cached_across_mcp_calls(mcp):
+    whoami = respx.get(WHOAMI_URL).mock(
+        return_value=_valid_whoami(aud=[DEFAULT_RESOURCE])
+    )
+    respx.get(DEVICE_INFO_URL).mock(
+        return_value=httpx.Response(200, json={"hostname": "wlanpi-9be"})
+    )
+    async with _serve(mcp) as http:
+        r1 = await http.post(
+            "/mcp",
+            json=_list_tools(1),
+            headers={"Authorization": "Bearer cached.jwt", **MCP_HEADERS},
+        )
+        r2 = await http.post(
+            "/mcp",
+            json=_call_tool("get_device_info", 2),
+            headers={"Authorization": "Bearer cached.jwt", **MCP_HEADERS},
+        )
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    assert whoami.call_count == 1
+
+
+@respx.mock
+async def test_aud_lacking_mcp_resource_returns_401(mcp):
+    respx.get(WHOAMI_URL).mock(
+        return_value=_valid_whoami(aud=["https://wlanpi-9be.local:31415"])
+    )
+    async with _serve(mcp) as http:
+        response = await http.post(
+            "/mcp",
+            json=_list_tools(),
+            headers={"Authorization": "Bearer core-only.jwt", **MCP_HEADERS},
+        )
+    assert response.status_code == 401
+    assert (
+        response.headers["www-authenticate"]
+        == f'Bearer error="invalid_token", resource_metadata="{DEFAULT_PRM}"'
+    )
+
+
+@respx.mock
+async def test_core_down_during_validation_returns_503(mcp):
+    respx.get(WHOAMI_URL).mock(side_effect=httpx.ConnectError("core down"))
+    async with _serve(mcp) as http:
+        response = await http.post(
+            "/mcp",
+            json=_list_tools(),
+            headers={"Authorization": "Bearer valid.jwt", **MCP_HEADERS},
+        )
+    assert response.status_code == 503
+    assert "www-authenticate" not in response.headers

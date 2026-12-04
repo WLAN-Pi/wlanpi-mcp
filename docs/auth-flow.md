@@ -1,125 +1,156 @@
-# Authentication flow: Claude → MCP → nginx → wlanpi-core
+# Authentication flow: OAuth 2.1, MCP edge validation, and legacy JWTs
 
-wlanpi-mcp implements **no authentication of its own**. The user holds a single
-wlanpi-core JWT, and that same token is forwarded on every outbound wlanpi-core API call,
-where core validates it. This document traces the token end to end.
+This document explains how authentication works across `wlanpi-core`, `wlanpi-webui`, and `wlanpi-mcp`, covering interactive OAuth 2.1 clients, the stdio login CLI, and legacy static `getjwt` tokens.
 
-The MCP endpoint (`/mcp`, streamable HTTP, stateless) is fronted by an MCP-owned
-nginx site: the uvicorn daemon binds loopback-only (127.0.0.1:8768) and nginx
-exposes it on `8767`, terminating the device's self-signed TLS. That is the
-only MCP endpoint: the plaintext `8766` fallback was removed (#17), so the JWT
-never crosses the LAN in cleartext.
+## Component roles
 
-## Sequence
+| Component | Service user | Origin | Role |
+|---|---|---|---|
+| `wlanpi-core` | `root` | `https://wlanpi-<name>.local` (via webui nginx on `:443`) and `:31415` | OAuth 2.1 authorization server (metadata, DCR, token issuance, refresh rotation, revocation, `whoami`) and core REST/WebSocket resource server |
+| `wlanpi-webui` | `wlanpi` | `https://wlanpi-<name>.local/oauth/authorize` (`:443`) | PAM login and OAuth consent UI; proxies protocol endpoints (`/.well-known/oauth-authorization-server`, `/oauth/token`, `/oauth/register`, `/oauth/revoke`) to `unix:/run/wlanpi_core.sock` |
+| `wlanpi-mcp` | `wlanpi-mcp` | `https://wlanpi-<name>.local:8767/mcp` (nginx TLS front to `127.0.0.1:8768`) | MCP protected resource server (RFC 9728 metadata, edge token validation, Origin enforcement) and stdio OAuth CLI (`wlanpi-mcp login`, `logout`, `status`) |
+
+Running `wlanpi-mcp` under its own unprivileged `wlanpi-mcp` user isolates it from the `wlanpi` user's sudoers access to `/usr/libexec/wlanpi-webui/get-core-token`.
+
+## Flow A: Browser MCP clients (Claude Desktop via `mcp-remote`, `opencode`)
 
 ```mermaid
 sequenceDiagram
-    participant CD as Claude Desktop
-    participant MR as mcp-remote (proxy)
-    participant MG as nginx (:8767 TLS, MCP front)
-    participant MW as MCP: BearerTokenMiddleware
-    participant CC as MCP: CoreClient
-    participant NG as nginx (:31415)
-    participant API as wlanpi-core (root)
+    participant C as MCP Client (mcp-remote / opencode)
+    participant M as wlanpi-mcp (:8767/mcp)
+    participant W as wlanpi-webui (:443)
+    participant A as wlanpi-core (root)
 
-    Note over CD,MR: User holds ONE wlanpi-core JWT
-    CD->>MR: launch w/ Authorization: Bearer <JWT>
-    Note over CD,CC: every MCP call is one POST - stateless, no server-side session
-    CD->>MR: CallTool (e.g. scan_wlan)
-    MR->>MG: POST /mcp (TLS on 8767)<br/>Authorization: Bearer <JWT>
-    MG->>MW: proxy_pass → 127.0.0.1:8768/mcp
-    alt no / non-Bearer token
-        MW-->>MR: 401 (reject tokenless request)
-    else Bearer present
-        MW->>MW: stash JWT in contextvar<br/>publish sha256(JWT) principal on scope["user"]
-        MW->>CC: dispatch tool → CoreClient.get(...)<br/>token read off this request (get_token)
-    end
-    CC->>NG: GET /api/v1/... over localhost<br/>Authorization: Bearer <JWT>
-    NG->>API: proxy_pass unix:/run/wlanpi_core.sock<br/>Bearer JWT, unchanged
-    API->>API: verify_auth_wrapper sees a Bearer<br/>⇒ verify_jwt_token (DB lookup + revocation)
-    alt JWT valid
-        API-->>NG: 200 + data
-        NG-->>CC: 200 + data
-        CC-->>CD: tool result
-    else JWT invalid/expired/revoked
-        API-->>CC: 401
-        CC-->>CD: tool error (no retry - MCP doesn't own the token)
-    end
+    C->>M: POST /mcp (no token)
+    M-->>C: 401 WWW-Authenticate: Bearer resource_metadata="https://<host>:8767/.well-known/oauth-protected-resource/mcp"
+    C->>M: GET /.well-known/oauth-protected-resource/mcp
+    M-->>C: {resource, authorization_servers: ["https://<host>"], bearer_methods_supported: ["header"], scopes_supported: ["wlanpi"]}
+    C->>W: GET /.well-known/oauth-authorization-server
+    W->>A: proxy unix:/run/wlanpi_core.sock
+    A-->>C: RFC 8414 metadata
+    C->>W: POST /oauth/register (loopback redirect, token_endpoint_auth_method=none)
+    W->>A: proxy to core
+    A-->>C: client_id
+    C->>W: Browser GET /oauth/authorize (code + PKCE S256 + state + resource)
+    W->>A: POST /api/v1/oauth/internal/authorize
+    W->>W: PAM login (/login) + consent screen (POST /oauth/authorize, CSRF)
+    W->>A: POST /api/v1/oauth/internal/requests/{id}/decision
+    W-->>C: 303 redirect to loopback callback (?code, state, iss)
+    C->>W: POST /oauth/token (authorization_code + code_verifier)
+    W->>A: proxy to core
+    A-->>C: {access_token (1 h), refresh_token (30 d sliding / 90 d max)}
+    C->>M: POST /mcp Authorization: Bearer <AT>
+    M->>A: GET /api/v1/auth/whoami (on cache miss)
+    A-->>M: {did, usr, cid, aud, scope, exp}
+    M->>M: Check aud includes MCP resource; cache sha256(AT)
+    M->>A: Forward Bearer <AT> to core :31415 API
+    A-->>M: 200 + data
+    M-->>C: 200 JSON-RPC result
 ```
 
-## Where each auth decision happens
+## MCP edge validation and cache semantics (`BearerTokenMiddleware`)
 
-```mermaid
-flowchart LR
-    A[Claude Desktop<br/>+ user JWT] -->|Bearer JWT| B[mcp-remote]
-    B -->|Bearer JWT| C{MCP middleware<br/>token present?}
-    C -->|no| C401[401 reject]
-    C -->|yes| D[CoreClient<br/>forwards Bearer only]
-    D -->|localhost:31415| H{core verify_auth_wrapper<br/>credential presented?}
-    H -->|Bearer| J[verify_jwt_token<br/>validate + revocation]
-    H -->|X-Request-Signature| I[HMAC path<br/>localhost only]
-    H -->|neither| L401[401]
-    J -->|valid| K[200 + data]
-    J -->|invalid| L[401]
+`wlanpi_mcp/middleware/bearer_token.py` runs as pure ASGI middleware (not `BaseHTTPMiddleware`) so each downstream handler runs in the same asyncio task and keeps its `ContextVar` values isolated from concurrent requests.
+
+### Public (unauthenticated) exemptions
+
+Only these paths bypass the Bearer check:
+
+- Exact RFC 9728 protected resource metadata paths (`PUBLIC_METADATA_PATHS`):
+  - `GET /.well-known/oauth-protected-resource/mcp`
+  - `GET /.well-known/oauth-protected-resource`
+- Single-use download ticket prefixes (`TICKET_PATH_PREFIXES`):
+  - `/pcap/<ticket>` (minted by `get_pcap_download_url`)
+  - `/profiler-report/<ticket>` (minted by `get_profiler_reports`)
+
+Every other HTTP request requires a validated Bearer token.
+
+### Origin check on `/mcp`
+
+The MCP SDK's built-in `enable_dns_rebinding_protection` stays off in `create_http_app` because the appliance answers to multiple host names behind nginx. Instead, `BearerTokenMiddleware` inspects the `Origin` header on `/mcp`:
+
+- Requests without an `Origin` header pass (non-browser clients such as `mcp-remote`, `opencode`, and CLIs omit `Origin`).
+- Requests with an `Origin` header must match an entry in `WLANPI_MCP_ALLOWED_ORIGINS` (comma-separated, empty by default), or the middleware rejects them with HTTP `403`.
+
+### Validation cache (`TokenValidationCache`)
+
+On an inbound Bearer token:
+
+1. Compute `sha256(token)` (raw tokens are never stored in the cache or on `scope["user"]`).
+2. Check the bounded LRU cache (`VALIDATION_CACHE_MAX_ENTRIES = 1024`). On a hit, dispatch immediately without calling `wlanpi-core`.
+3. On a miss, call `GET /api/v1/auth/whoami` on `WLANPI_CORE_URL` with `Authorization: Bearer <token>` using an internal `httpx.AsyncClient` that never recurses through the middleware.
+4. Check the returned `aud` claim:
+   - If `aud` is present, it must contain `WLANPI_MCP_RESOURCE_URL` (normalized for scheme/host case, default port, and trailing slash).
+   - If `aud` is absent (a legacy `getjwt` token), it is accepted when `WLANPI_MCP_ACCEPT_LEGACY_TOKENS=true` (the default).
+5. Cache `sha256(token)` for `min(30 s, exp - now)`.
+
+### HTTP 401 vs 503 and mid-request revocation
+
+The status code distinguishes client credential failures from backend outages:
+
+- **HTTP `401`** with `WWW-Authenticate: Bearer resource_metadata="..."` when no Bearer token is presented.
+- **HTTP `401`** with `WWW-Authenticate: Bearer error="invalid_token", resource_metadata="..."` when `whoami` returns `401`, when `aud` lacks the MCP resource, or when a cached token fails mid-request.
+- **HTTP `503`** (without `WWW-Authenticate`) when `wlanpi-core` is unreachable (`httpx.TransportError`), returns a `5xx`, or returns an invalid `whoami` payload. Answering `503` prevents OAuth clients from discarding valid tokens during a core restart or outage.
+
+When a token is revoked inside the 30-second cache window, the next tool or resource call receives `401` from `wlanpi-core` inside `CoreClient._send()`. `CoreClient` marks the per-request `TokenAuthState` (`current_auth_state` contextvar) invalid, which immediately evicts the `sha256(token)` cache entry. Because the daemon runs with `json_response=True`, nothing has been streamed when `http.response.start` reaches the middleware's ASGI `send` wrapper; the wrapper suppresses the pending 200 JSON-RPC error body and sends a real HTTP `401` with `WWW-Authenticate: Bearer error="invalid_token", resource_metadata="..."`. OAuth clients therefore refresh or prompt re-login instead of surfacing a tool error.
+
+## Flow B: Stdio mode and the OAuth CLI
+
+In stdio transport (`python -m wlanpi_mcp --transport stdio`), there are no inbound HTTP headers. Use the built-in OAuth CLI (`wlanpi_mcp/oauth/` and `wlanpi_mcp/__main__.py`):
+
+```bash
+wlanpi-mcp login --core https://wlanpi-<name>.local --ca ~/.config/wlanpi/self-signed-wlanpi.cert
+wlanpi-mcp status
+wlanpi-mcp logout --core https://wlanpi-<name>.local
 ```
 
-## The key handoffs, in words
+1. `wlanpi-mcp login` discovers RFC 8414 metadata, starts a single-request loopback listener on `127.0.0.1:<ephemeral>/callback`, opens your browser with the preseeded first-party client ID `wlanpi-mcp-cli`, PKCE `S256`, `state`, and `resource=https://wlanpi-<name>.local:31415`, exchanges the authorization code, and writes credentials to `$XDG_CONFIG_HOME/wlanpi-mcp/credentials.json` (directory mode `0700`, temp file created `0600` with `tempfile.mkstemp`, atomic `os.replace`, keyed per issuer).
+2. `wlanpi-mcp status` prints the issuer, username (from the JWT `usr` claim), client ID, scope, and expiry status without printing token material.
+3. `wlanpi-mcp logout` revokes the refresh token at `/oauth/revoke` and removes the issuer's stored credentials.
 
-| Hop | Carries | Auth decision |
-|---|---|---|
-| Claude Desktop → mcp-remote | `Authorization: Bearer <JWT>` | none - just transport |
-| mcp-remote → MCP nginx front (`:8767` TLS) | the same Bearer on every `/mcp` POST | **nginx:** TLS termination with the self-signed cert; the JWT is encrypted in transit |
-| MCP nginx front → MCP middleware | same Bearer, forwarded to `127.0.0.1:8768` | **MCP:** reject if no Bearer (401); else stash JWT in contextvar |
-| MCP CoreClient → core nginx | `Bearer <JWT>` | none yet - MCP never validates |
-| core nginx → core (unix socket) | the same Bearer, proxied unchanged | none - nginx only proxies |
-| core `verify_auth_wrapper` | sees a Bearer | **core:** takes JWT branch → validates token, checks revocation |
+### Token precedence and stdio refresh (`CoreClient`)
 
-The single source of truth for "is this caller allowed" stays in core's `verify_jwt_token` -
-MCP and nginx only route; neither mints nor validates tokens. The one JWT the user holds
-is the same credential end to end.
+`CoreClient` resolves the outbound token in this order:
 
-## How core picks the auth scheme
+1. Inbound HTTP request contextvar (`current_token`), used exclusively in HTTP daemon mode.
+2. Stored OAuth credentials for the target issuer (`$XDG_CONFIG_HOME/wlanpi-mcp/credentials.json`).
+3. Static `WLANPI_CORE_TOKEN` from config or environment.
 
-Core chooses the scheme from the credentials presented (wlanpi-core#159): a Bearer goes to
-JWT validation, an `X-Request-Signature` goes to HMAC (localhost only), and neither is a
-401. Source IP no longer matters for a Bearer, so the MCP service needs no special header
-and never touches the root-owned HMAC secret.
+Capture WebSocket tools (`wlanpi_mcp/tools/capture.py`, `wlanpi_mcp/tools/capture_file.py`) use the same precedence via `CoreClient.current_token()` and send the token in the first WebSocket auth message (never in the URL).
 
-## One token per request: the stateless transport
+Refresh and retry behavior differs strictly by transport:
 
-The daemon serves streamable HTTP in stateless mode (`stateless_http=True` in
-`create_http_app`). There is no server-side MCP session: every `POST /mcp` is a complete
-exchange, handled by a server instance created for that request and torn down after it.
-Two consequences:
+- **HTTP daemon mode**: `CoreClient` never reads stored OAuth credentials and never retries on `401`.
+- **Stdio mode with stored OAuth credentials**: `CoreClient` refreshes proactively when fewer than 60 seconds remain, and refreshes and retries at most once on `401` (serialized with an `asyncio.Lock`). Rotated refresh tokens are persisted atomically; an `invalid_grant` response clears stored credentials for that issuer, while a `503` (for example, NTP unset after reboot) preserves them.
 
-- **The token that reaches wlanpi-core is the Bearer on that very request.**
-  The middleware sets a contextvar from that request's `Authorization` header, and
-  `get_token()` (`wlanpi_mcp/auth/token_context.py`) reads only that contextvar. mcp 2.x
-  runs each handler in the context of the request that carried the call, so concurrent
-  requests with different tokens stay isolated.
-- **There is no session for another caller to inject into.** Under the legacy SSE
-  transport a session spanned a long-lived `GET /sse` plus per-call `POST /messages/`
-  requests routed by `session_id`, and the server had to bind each session to the token
-  that opened it. With nothing shared between requests, that attack surface is gone.
+## Legacy / machine-to-machine tokens (`getjwt` and `WLANPI_CORE_TOKEN`)
 
-`BearerTokenMiddleware` still publishes a principal on `scope["user"]` keyed by
-`sha256(token)`. The SDK's streamable HTTP session manager binds sessions to that
-principal and refuses a mismatched request with the same `404` as a nonexistent session,
-so the per-token binding is in place should stateful mode ever be enabled. The token is
-not parsed or validated here (that stays wlanpi-core's job); the fingerprint only needs to
-be stable and unique per token, so a raw SHA-256 suffices and keeps the token itself off
-the principal object.
+Static JWTs minted with `sudo getjwt <device_id>` remain supported unchanged:
 
-Why stateless: the legacy SSE transport stranded Claude Code after any reconnect (daemon
-restart, idle gap). The client re-opened the stream without re-sending `initialize`, and
-the server answered every later tool call with `-32602 Invalid request parameters`
-(python-sdk issue #2579, closed as not planned). A stateless server has no handshake
-state to lose. Transport
-encryption is a separate control and is provided by the MCP nginx front:
-nginx terminates TLS on 8767 (self-signed cert) in front of the loopback-only
-daemon, so the token never crosses the wire in cleartext.
+- **HTTP clients**: send `Authorization: Bearer <jwt>` on `/mcp`. Tokens without an `aud` claim pass edge validation while `WLANPI_MCP_ACCEPT_LEGACY_TOKENS=true`.
+- **Stdio mode**: set `WLANPI_CORE_TOKEN` in the environment or `/etc/wlanpi-mcp/config.env` when no OAuth credentials are stored for the issuer.
 
-## Stdio mode
+## Stateless transport and request isolation
 
-There are no HTTP headers in stdio transport, so the middleware/contextvar path does not
-apply. `WLANPI_CORE_TOKEN` from config/env is the fallback token source.
+`create_http_app()` configures streamable HTTP on `/mcp` with `stateless_http=True` and `json_response=True`. Every `POST /mcp` is self-contained with no server-side MCP session, avoiding stranded clients after daemon restarts or idle gaps. `BearerTokenMiddleware` still publishes a `sha256(token)` principal on `scope["user"]` so session binding holds if stateful mode is ever enabled.
+
+## Tested client versions
+
+Client discovery, DCR payloads, callback shapes, and TLS trust environment variables were empirically verified against a local HTTPS mock server with these pinned versions:
+
+| Client | Runtime | Callback redirect shape | DCR compatibility | TLS trust env vars |
+|---|---|---|---|---|
+| `mcp-remote@0.17.2` | Node `v22.22.1` | `http://localhost:<port>/oauth/callback` on macOS and Linux (`http://127.0.0.1:<port>/oauth/callback` on Windows); deterministic hash-derived port in `3335..49150` (probes up to 8 consecutive ports; callback server binds `127.0.0.1`) | Sends `token_endpoint_auth_method: "none"` and `scope: "wlanpi"` (read from PRM `scopes_supported`); extra RFC 7591 fields safely ignored; stores tokens in `~/.mcp-auth/mcp-remote-v1/` (`0600` files) | `NODE_EXTRA_CA_CERTS` |
+| `opencode v2.4.3` | `Bun v1.4.4` | Registers both `http://127.0.0.1:<port>/callback` and `http://localhost:<port>/callback` on an ephemeral port | Sends `token_endpoint_auth_method: "none"` and `scope: "wlanpi"`; both loopback URIs accepted by core DCR; set `"oauth": false` on static-header entries to disable OAuth auto-detection | `NODE_EXTRA_CA_CERTS` and `SSL_CERT_FILE` (both empirically confirmed under Bun) |
+
+End-to-end browser login and consent (Chrome, Firefox, Safari), silent refresh after an MCP edge HTTP `401`, refresh-token retention across an HTTP `503` reboot or NTP-unset window, and Windows `.local` mDNS resolution remain hardware-pending until verified against a live WLAN Pi device.
+
+## Recorded phase-1 deviations
+
+Five deliberate deviations from standard OAuth/MCP recommendations are accepted in phase 1 (documented in the implementation plan, section 9):
+
+1. **Token passthrough**: `wlanpi-mcp` forwards the client's access token to `wlanpi-core` rather than exchanging it. Accepted because `wlanpi-core` is both the issuer and the sole upstream on a single-owner appliance, and the token's `aud` explicitly lists both resources. Phase 2 replaces this with RFC 8693 token exchange.
+2. **Multi-audience tokens**: Browser MCP logins issue tokens with `aud = [core API, MCP resource]` so one login serves both hops.
+3. **Open DCR on the LAN**: Any LAN client can dynamically register a loopback-redirect public client. Risk is bounded by PAM login, an unverified-client consent badge, a 256-client cap with idle eviction, per-IP rate limiting, and the `OAUTH_DCR_ENABLED=false` kill switch.
+4. **Edge validation via `whoami` instead of local verification**: `wlanpi-mcp` validates tokens through core's `GET /api/v1/auth/whoami` (cached up to 30 s) because tokens are HS256 with DB-backed revocation. Mid-request `401` conversion ensures clients still receive HTTP `401` if a token is revoked inside the cache window.
+5. **Origin check replacing SDK DNS-rebinding protection**: `enable_dns_rebinding_protection` stays off because the appliance answers to multiple host names; `BearerTokenMiddleware` enforces `WLANPI_MCP_ALLOWED_ORIGINS` on requests that carry an `Origin` header.
