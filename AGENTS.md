@@ -2,11 +2,161 @@
 
 Read this first.
 
+## Every change
+
+- Comments explain why, not what. Keep a comment only for what the code
+  cannot show: an outside constraint with its source, a `TODO` with an issue
+  link, or a `ponytail:` note. No commented-out code, banners or change
+  narration. The `comment lint` CI job checks added lines with
+  `comment_lint.py` from WLAN-Pi/developers; `comment-ok: <reason>` on a line
+  allows a real exception.
+- Prove it works: nothing is done until it is verified. Fill in the
+  Verification section of the PR template with the commands you ran, what
+  they showed, and what you did not run.
+- Subtract before you add: remove first, then build. Delete the dead code,
+  unused dependencies and stale docs that a change makes obsolete before
+  adding new ones.
+
+## What this repo is
+
+An MCP server that exposes WLAN Pi capabilities to AI assistants. The server
+is a thin bridge to the wlanpi-core API on `https://localhost:31415`.
+
+- Every tool and resource goes through the wlanpi-core API. Nothing runs a
+  local subprocess or reads a local file. A capability with no wlanpi-core
+  endpoint gets the endpoint added in wlanpi-core first.
+- Packet capture uses the wlanpi-core WebSocket (`/api/v1/streaming/capture`)
+  with the same host and JWT. The file-backed capture tools
+  (`tools/capture_file.py`) are the one exception to the no-local-file rule:
+  they write and read pcapng files only under `Settings.PCAP_CAPTURE_DIR`,
+  through `wlanpi_mcp/capture/storage.py`.
+
+## Authentication
+
+- The server has no authentication of its own. The client sends a
+  wlanpi-core JWT as `Authorization: Bearer <token>`, and the server passes
+  that same token on every wlanpi-core call, where wlanpi-core validates the
+  token. Do not add server-side auth.
+- `middleware/bearer_token.py` rejects a request with no token (401) and
+  stores the token in the `auth/token_context.py` contextvar, which
+  `CoreClient` reads. That contextvar is the only token source, and
+  concurrent requests with different tokens stay isolated
+  (`tests/test_server.py`). The middleware is pure ASGI, not
+  `BaseHTTPMiddleware`, so the downstream app runs in the same task and sees
+  the contextvar.
+- The server never verifies, refreshes, caches or retries a token. A 401 from
+  wlanpi-core reaches the client as a tool error, including when the token
+  expires mid-session; tool calls keep failing until the client reconnects
+  with a new token. Stdio mode has no HTTP headers, so `WLANPI_CORE_TOKEN`
+  from the config or environment is the token there.
+- The daemon transport is stateless streamable HTTP on `/mcp`, set in
+  `create_http_app()` in `server.py`, the one place for transport settings.
+  Every `POST /mcp` is a complete exchange, so a client that reconnects after
+  a restart cannot strand a session. Do not add a session-holding transport
+  without proving the per-token binding: the middleware publishes a
+  `sha256(token)` principal on `scope["user"]` for that case.
+- The capture WebSocket sends the token as the first message
+  (`{"command":"auth","token":...}`). Never put the token in the WebSocket URL.
+
+## Download tickets
+
+`get_pcap_download_url` and `get_profiler_reports` links are the only tokens
+the server mints:
+
+- A ticket is random, single use (popped on first use), held only in memory,
+  and expires after `DOWNLOAD_TTL_S` (300 s). A ticket is minted only after
+  wlanpi-core accepts the caller's JWT (`GET /api/v1/system/device/info` in
+  `download_links.py`).
+- `BearerTokenMiddleware` lets `/pcap/` and `/profiler-report/`
+  (`TICKET_PATH_PREFIXES`) through without a JWT because each route checks
+  the ticket itself. `/pcap/<ticket>` and `/profiler-report/<ticket>` must
+  stay the only routes under those prefixes (`tests/test_server.py`).
+- A pcap ticket names one file inside `PCAP_CAPTURE_DIR`. A profiler-report
+  ticket holds a snapshot of the bytes, capped at `MAX_DOWNLOAD_BYTES` per
+  call, and never names a path.
+- The `curl` command uses the request's `Host` header. `download_links.py`
+  checks the host against a host[:port] pattern and builds the base URL, and
+  every argument is `shlex.quote`d. Reuse `download_links.py` for any new
+  one-time link.
+
+## Commands
+
+```bash
+pip install -e ".[testing]"
+pytest tests/test_auth.py::test_passes_token_to_downstream_context
+python -m wlanpi_mcp --transport stdio
+python -m wlanpi_mcp --transport streamable-http
+dpkg-buildpackage -us -uc
+```
+
+`asyncio_mode = auto` is set, so async tests need no marker. The streamable
+HTTP transport is how systemd runs the daemon (`debian/wlanpi-mcp.service`).
+
+## Code layout
+
+- `server.py` `create_server()` registers every module. Each module in
+  `tools/` and `resources/` has one `register(mcp, client)` function, and each
+  module in `prompts/` has `register(mcp)`. A new capability is a new module
+  plus a `register()` call.
+- `client/core_client.py` `CoreClient` is the one httpx client for
+  wlanpi-core. A non-2xx raises `CoreAPIError` with the status and detail of
+  wlanpi-core; keep that detail in the tool error. Each wlanpi-core failure
+  class (`CoreAPIError`, `CoreUnavailableError`, `CoreBadResponseError`,
+  `MissingTokenError`) is a `ToolError` and a `ResourceError` and keeps its
+  httpx or stdlib base. The client then sees what wlanpi-core said instead of
+  a bare "Error executing tool".
+- Tools return `{"error": "..."}` dicts rather than raising, except
+  `fetch_pcap_file` and failures from wlanpi-core. `fetch_pcap_file` returns
+  one `EmbeddedResource` blob and raises `ToolError`; the tool is registered
+  with `structured_output=False`, because structured output sends the pcap
+  twice (#50).
+- `config.py` has no service allowlist: `list_allowed_services` reads the
+  allowlist from wlanpi-core, and wlanpi-core enforces the allowlist on every
+  `/service/*` call. `ALLOW_POWER_CONTROL` (default true) gates
+  `reboot_device` and `shutdown_device`.
+- Every `@mcp.tool` passes `annotations=hints.READ_ONLY`, `ADDITIVE` or
+  `DESTRUCTIVE` (`tools/hints.py`). Add each new tool to
+  `tests/test_tool_annotations.py`.
+- Tool docstrings are the descriptions the model reads. Write them for the
+  model.
+- `capture/pcapng.py` and `capture/dot11.py` are vendored from wlanpi-core
+  `tools/capture_harness/capture_harness.py` and extended here. Re-sync the
+  shared parsing logic, keep the local extensions, and do not add scapy or
+  dpkt.
+- A capture lives with its WebSocket. An owner stops and closes the capture
+  in a `finally`, and every result states `role`, `session_id` and `config`.
+  `capture_scan` subscribes when another session owns the interface.
+- `CHANNEL_SET_FAILED` events are not fatal and go into `channel_issues`; a
+  partial capture must not be reported as complete.
+- `max_frames` bounds the per-frame records only: 0 returns counts only, and a
+  negative value returns every frame. Frame counts are always exact.
+- The streaming tools also write the raw pcapng to the capture directory
+  through `storage.try_open_capture_file`, best effort, so a storage problem
+  never breaks a capture.
+- The file capture handle is `capture_id`, not `session_id`; some clients drop
+  a tool argument named `session_id`. `session_id` stays only as an alias for
+  existing callers. The filename embeds the id
+  (`capture-<stamp>-<id>.pcapng`), so a capture is found on disk after the
+  in-memory registry is gone. Test tools through `tool.run(args)`, not only
+  `.fn(...)`.
+- `get_profiler_reports` keeps the arguments and result shape that existing
+  callers use. The tool needs wlanpi-core 2.4.8 or later; a 404 on the file
+  listing becomes an upgrade message.
+
+## Deployment
+
+The Debian package (`debian/`) is built with dh-virtualenv into
+`/opt/wlanpi-mcp`, depends on `wlanpi-core`, and runs as the `wlanpi` user
+through `debian/wlanpi-mcp.service` (streamable HTTP, config from
+`/etc/wlanpi-mcp/config.env`, example in
+`install/etc/wlanpi-mcp/config.env.example`).
+
 ## Branch and PR rules
 
 - PRs target `main` (the default branch).
-- Always branch from `main`, never from another PR branch. Rebase or
-  recreate your branch if it has drifted; do not stack PR branches.
+- Always branch from `main`, never from another PR branch. When `main`
+  moves, merge `main` into your branch. Do not rebase or force-push a shared
+  branch, and do not stack PR branches.
 - One concern per PR. Size is a soft target: above 500 changed lines, add a
   `Review order` section to the description; above 1,000 is fine when the
   change is cohesive. Split only at real seams, never to hit a number. Put
