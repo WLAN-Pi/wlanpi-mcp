@@ -26,10 +26,10 @@ is a thin bridge to the wlanpi-core API on `https://localhost:31415`.
   local subprocess or reads a local file. A capability with no wlanpi-core
   endpoint gets the endpoint added in wlanpi-core first.
 - Packet capture uses the wlanpi-core WebSocket (`/api/v1/streaming/capture`)
-  with the same host and JWT. The file-backed capture tools
-  (`tools/capture_file.py`) are the one exception to the no-local-file rule:
-  they write and read pcapng files only under `Settings.PCAP_CAPTURE_DIR`,
-  through `wlanpi_mcp/capture/storage.py`.
+  with the same host and JWT. The streaming and file-backed capture tools
+  (`tools/capture.py`, `tools/capture_file.py`) are the one exception to the
+  no-local-file rule: they write and read pcapng files only under
+  `Settings.PCAP_CAPTURE_DIR`, through `wlanpi_mcp/capture/storage.py`.
 
 ## Authentication
 
