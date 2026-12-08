@@ -108,8 +108,9 @@ def get_settings() -> Settings:
     """Return the server settings from the config file.
 
     When the default config file exists but is unreadable (for example, when
-    running stdio mode as a user other than ``wlanpi-mcp``), log a warning once
-    and fall back to environment variables and built-in defaults.
+    running stdio mode or CLI subcommands as a user other than ``wlanpi-mcp``),
+    log an info message once and fall back to environment variables and
+    built-in defaults.
     """
     global _warned_unreadable_env_file
     try:
@@ -117,7 +118,7 @@ def get_settings() -> Settings:
     except PermissionError:
         if not _warned_unreadable_env_file:
             _warned_unreadable_env_file = True
-            log.warning(
+            log.info(
                 "Cannot read %s (permission denied); continuing with "
                 "environment variables and defaults.",
                 Settings.model_config.get("env_file", DEFAULT_ENV_FILE),

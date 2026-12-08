@@ -674,9 +674,6 @@ async def test_mcp_rejects_evil_origin_in_assembled_app(mcp):
     assert response.status_code == 403
 
 
-# --- MCP-1b: edge token validation and mid-request 401 conversion ----------
-
-
 def _list_tools(request_id: int = 1) -> dict:
     return {"jsonrpc": "2.0", "id": request_id, "method": "tools/list", "params": {}}
 

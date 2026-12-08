@@ -171,9 +171,6 @@ async def test_middleware_current_request_reaches_request_base_url():
     assert current_request.get() is None
 
 
-# --- Origin check on /mcp and RFC 9728 metadata exemptions -----------------
-
-
 async def test_mcp_rejects_disallowed_origin(http):
     response = await http.post(
         "/mcp",
@@ -227,9 +224,6 @@ async def test_prm_paths_exempt_from_bearer_middleware(http, path):
     response = await http.get(path)
     assert response.status_code == 200
     assert response.json() == {"ok": True}
-
-
-# --- MCP-1b: edge validation, audience check, caching, core down -----------
 
 
 @respx.mock

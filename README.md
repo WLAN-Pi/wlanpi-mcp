@@ -71,7 +71,7 @@ Upgrading from a release that served `/sse`? Remove the old entry (`claude mcp r
 
 If Claude Code runs on the device, you can skip the HTTP hop and launch the server over stdio. Stdio runs as the invoking user (for example `wlanpi`), not the `wlanpi-mcp` service user:
 
-- Because `/etc/wlanpi-mcp/config.env` is mode `0640` (`root:wlanpi-mcp`), `wlanpi-mcp` logs one warning when it cannot read that file and continues with defaults and environment variables. Pass `WLANPI_CORE_TOKEN` (and any other overrides) via `--env` or your shell environment.
+- Because `/etc/wlanpi-mcp/config.env` is mode `0640` (`root:wlanpi-mcp`), `wlanpi-mcp` logs one info message when it cannot read that file and continues with defaults and environment variables. Pass `WLANPI_CORE_TOKEN` (and any other overrides) via `--env` or your shell environment.
 - Because `/tmp/wlanpi-mcp` is mode `0750` (`wlanpi-mcp:wlanpi-mcp`), file-backed captures in stdio mode fall back to a per-user directory (`$XDG_RUNTIME_DIR/wlanpi-mcp/captures` when available, otherwise `/tmp/wlanpi-mcp-<uid>/captures`). Set `PCAP_CAPTURE_DIR` to override this path. Captures written in stdio mode are readable by `fetch_pcap_file` and `list_pcap_files` in that stdio process, but are not served by the HTTP daemon's `/pcap/` download tickets (those tickets live in memory inside the HTTP daemon).
 
 ```bash
@@ -122,7 +122,7 @@ Restart Claude Desktop after editing the file. The WLAN Pi tools appear under th
 
 ## Configuration
 
-Settings load from the environment or `/etc/wlanpi-mcp/config.env` (owned by `root:wlanpi-mcp`, mode `0640`). If `/etc/wlanpi-mcp/config.env` exists but is unreadable by the invoking user (such as a stdio debugging session), `wlanpi-mcp` logs one warning and continues with environment variables and defaults:
+Settings load from the environment or `/etc/wlanpi-mcp/config.env` (owned by `root:wlanpi-mcp`, mode `0640`). If `/etc/wlanpi-mcp/config.env` exists but is unreadable by the invoking user (such as a CLI or stdio session), `wlanpi-mcp` logs one info message and continues with environment variables and defaults:
 
 | Variable | Default | Purpose |
 |---|---|---|

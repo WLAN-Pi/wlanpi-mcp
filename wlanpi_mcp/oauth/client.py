@@ -8,7 +8,9 @@ Coded against the OAuth implementation plan (revision 4), sections 1.1 and 1.3:
 """
 
 import asyncio
+import os
 import ssl
+import sys
 import time
 import webbrowser
 from collections.abc import AsyncIterator, Callable
@@ -412,6 +414,35 @@ async def revoke_credentials(
     return True
 
 
+def _can_launch_browser() -> bool:
+    """Return True when the environment appears capable of opening a browser."""
+    if sys.platform in ("darwin", "win32"):
+        return True
+    return bool(
+        os.environ.get("BROWSER")
+        or os.environ.get("DISPLAY")
+        or os.environ.get("WAYLAND_DISPLAY")
+    )
+
+
+def _launch_browser(
+    auth_url: str,
+    open_browser: Callable[[str], Any] | None = None,
+) -> bool:
+    """Attempt to open ``auth_url`` in a browser; return False if manual open is needed."""
+    if open_browser is not None:
+        try:
+            return open_browser(auth_url) is not False
+        except webbrowser.Error:
+            return False
+    if not _can_launch_browser():
+        return False
+    try:
+        return bool(webbrowser.open(auth_url))
+    except webbrowser.Error:
+        return False
+
+
 async def login(
     issuer_url: str,
     *,
@@ -442,8 +473,11 @@ async def login(
             scope=scope,
             resource=resource,
         )
-        opener = open_browser if open_browser is not None else webbrowser.open
-        opener(auth_url)
+        if not _launch_browser(auth_url, open_browser=open_browser):
+            print(
+                f"Open this URL in a browser to complete login:\n{auth_url}",
+                flush=True,
+            )
         callback = await asyncio.to_thread(server.wait_for_callback, state, timeout)
 
     if callback.iss is not None and callback.iss.rstrip("/") != metadata.issuer:

@@ -42,7 +42,7 @@ def test_get_settings_tolerates_unreadable_env_file_and_warns_once(
         monkeypatch.setattr(builtins, "open", deny_env_file)
 
     try:
-        with caplog.at_level(logging.WARNING, logger=config.__name__):
+        with caplog.at_level(logging.INFO, logger=config.__name__):
             first = get_settings()
             second = get_settings()
     finally:
@@ -53,10 +53,12 @@ def test_get_settings_tolerates_unreadable_env_file_and_warns_once(
     assert first.WLANPI_MCP_HOST == "127.0.0.1"
     assert second.WLANPI_CORE_TOKEN == "from-env"
 
-    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-    assert len(warnings) == 1
-    assert str(unreadable) in warnings[0].getMessage()
-    assert "permission denied" in warnings[0].getMessage().lower()
+    infos = [r for r in caplog.records if r.levelno == logging.INFO]
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(infos) == 1
+    assert warnings == []
+    assert str(unreadable) in infos[0].getMessage()
+    assert "permission denied" in infos[0].getMessage().lower()
 
 
 def test_oauth_defaults_derive_from_eth0_mac(tmp_path: Path, monkeypatch) -> None:

@@ -150,8 +150,6 @@ async def test_read_timeout_says_core_did_not_answer(client):
     assert isinstance(info.value, httpx.TransportError)
 
 
-# --- MCP-4: stdio OAuth precedence and refresh -----------------------------
-
 _STDIO_ISSUER = "https://localhost"
 _STDIO_METADATA_URL = f"{_STDIO_ISSUER}/.well-known/oauth-authorization-server"
 _STDIO_TOKEN_URL = f"{_STDIO_ISSUER}/oauth/token"

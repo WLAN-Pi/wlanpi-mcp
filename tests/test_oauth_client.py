@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import webbrowser
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -33,6 +34,7 @@ from wlanpi_mcp.oauth import (
     refresh_credentials,
     revoke_credentials,
 )
+from wlanpi_mcp.oauth import client as oauth_client
 
 ISSUER = "https://wlanpi-9be.local"
 METADATA_URL = f"{ISSUER}/.well-known/oauth-authorization-server"
@@ -432,3 +434,71 @@ class TestLoginRefreshRevoke:
         form = parse_qs(revoke_route.calls[0].request.content.decode("utf-8"))
         assert form["token"] == ["rt-1"]
         assert form["client_id"] == [DEFAULT_CLIENT_ID]
+
+    @respx.mock
+    async def test_login_prints_auth_url_when_headless_without_browser(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        respx.get(METADATA_URL).mock(
+            return_value=httpx.Response(200, json=METADATA_DOC)
+        )
+        monkeypatch.setattr(oauth_client.sys, "platform", "linux")
+        monkeypatch.delenv("BROWSER", raising=False)
+        monkeypatch.delenv("DISPLAY", raising=False)
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+
+        webbrowser_calls: list[str] = []
+
+        def unexpected_open(url: str) -> bool:
+            webbrowser_calls.append(url)
+            return True
+
+        monkeypatch.setattr(oauth_client.webbrowser, "open", unexpected_open)
+        store = CredentialStore(tmp_path / "credentials.json")
+
+        with pytest.raises(OAuthCallbackError) as exc_info:
+            await login(ISSUER, store=store, resource=f"{ISSUER}:31415", timeout=0.05)
+
+        assert exc_info.value.error == "timeout"
+        assert webbrowser_calls == []
+        out = capsys.readouterr().out
+        assert AUTHORIZE_URL in out
+        assert f"client_id={DEFAULT_CLIENT_ID}" in out
+        assert "code_challenge_method=S256" in out
+
+    @respx.mock
+    @pytest.mark.parametrize("failure_mode", ["returns_false", "raises_error"])
+    async def test_login_prints_auth_url_when_webbrowser_open_fails(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        failure_mode: str,
+    ) -> None:
+        respx.get(METADATA_URL).mock(
+            return_value=httpx.Response(200, json=METADATA_DOC)
+        )
+        monkeypatch.setattr(oauth_client.sys, "platform", "linux")
+        monkeypatch.setenv("DISPLAY", ":0")
+
+        attempted: list[str] = []
+
+        def failing_open(url: str) -> bool:
+            attempted.append(url)
+            if failure_mode == "raises_error":
+                raise webbrowser.Error("no runnable browser")
+            return False
+
+        monkeypatch.setattr(oauth_client.webbrowser, "open", failing_open)
+        store = CredentialStore(tmp_path / "credentials.json")
+
+        with pytest.raises(OAuthCallbackError) as exc_info:
+            await login(ISSUER, store=store, timeout=0.05)
+
+        assert exc_info.value.error == "timeout"
+        assert len(attempted) == 1
+        out = capsys.readouterr().out
+        assert attempted[0] in out
