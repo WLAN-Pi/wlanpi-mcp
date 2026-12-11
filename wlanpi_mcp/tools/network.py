@@ -4,7 +4,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
-from wlanpi_mcp.client.core_client import CoreClient
+from wlanpi_mcp.client.core_client import CoreClient, path_segment
 from wlanpi_mcp.tools import hints
 
 
@@ -20,7 +20,9 @@ def register(mcp: MCPServer, client: CoreClient) -> None:
             interface: Optional interface name (e.g. 'eth0'). If omitted, returns all interfaces.
         """
         if interface:
-            return await client.get(f"/api/v1/network/interfaces/{interface}")
+            return await client.get(
+                f"/api/v1/network/interfaces/{path_segment(interface)}"
+            )
         return await client.get("/api/v1/network/interfaces")
 
     @mcp.tool(annotations=hints.READ_ONLY)
@@ -47,7 +49,7 @@ def register(mcp: MCPServer, client: CoreClient) -> None:
         Args:
             interface: Ethernet interface name (e.g. 'eth0'), or 'all' for every interface
         """
-        return await client.get(f"/api/v1/network/ethernet/{interface}")
+        return await client.get(f"/api/v1/network/ethernet/{path_segment(interface)}")
 
     @mcp.tool(annotations=hints.READ_ONLY)
     async def get_routing_table(namespace: str | None = None) -> dict[str, Any]:
@@ -95,7 +97,9 @@ def register(mcp: MCPServer, client: CoreClient) -> None:
         Args:
             interface: Interface name (e.g. 'eth0')
         """
-        return await client.get(f"/api/v1/network/interfaces/{interface}/link-stats")
+        return await client.get(
+            f"/api/v1/network/interfaces/{path_segment(interface)}/link-stats"
+        )
 
     @mcp.tool(annotations=hints.READ_ONLY)
     async def get_wlan_link(interface: str) -> dict[str, Any]:
@@ -134,7 +138,9 @@ def register(mcp: MCPServer, client: CoreClient) -> None:
             interface: The client interface, e.g. 'wlan0', or a network
                 profile's iface_display_name such as 'mlo-client'.
         """
-        return await client.get(f"/api/v1/network/interfaces/{interface}/wlan-link")
+        return await client.get(
+            f"/api/v1/network/interfaces/{path_segment(interface)}/wlan-link"
+        )
 
     @mcp.tool(annotations=hints.DESTRUCTIVE)
     async def renew_dhcp_lease(interface: str) -> dict[str, Any]:
@@ -147,7 +153,9 @@ def register(mcp: MCPServer, client: CoreClient) -> None:
         Args:
             interface: Interface name (e.g. 'eth0')
         """
-        return await client.post(f"/api/v1/network/interfaces/{interface}/renew")
+        return await client.post(
+            f"/api/v1/network/interfaces/{path_segment(interface)}/renew"
+        )
 
     @mcp.tool(annotations=hints.READ_ONLY)
     async def get_wlan_usb_drivers() -> dict[str, Any]:
