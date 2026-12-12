@@ -36,29 +36,51 @@ is a thin bridge to the wlanpi-core API on `https://localhost:31415`.
 
 ## Authentication
 
-- The server has no authentication of its own. The client sends a
-  wlanpi-core JWT as `Authorization: Bearer <token>`, and the server passes
-  that same token on every wlanpi-core call, where wlanpi-core validates the
-  token. Do not add server-side auth.
-- `middleware/bearer_token.py` rejects a request with no token (401) and
-  stores the token in the `auth/token_context.py` contextvar, which
-  `CoreClient` reads. That contextvar is the only token source, and
+- In phase 1, the server keeps JWT passthrough to wlanpi-core while validating
+  tokens at the MCP edge so OAuth clients receive HTTP 401 instead of HTTP 200
+  JSON-RPC tool errors when a token expires or is revoked. See
+  `docs/auth-flow.md` for the full sequence and recorded phase-1 deviations.
+- `middleware/bearer_token.py` rejects tokenless requests with 401 and
+  `WWW-Authenticate: Bearer resource_metadata="..."`, enforces the `/mcp`
+  `Origin` check against `WLANPI_MCP_ALLOWED_ORIGINS` (empty by default;
+  non-browser clients without `Origin` pass), validates tokens on cache miss
+  via wlanpi-core's `GET /api/v1/auth/whoami`, and caches `sha256(token)` for
+  `min(30 s, exp - now)` in `TokenValidationCache` (1024 entries). Tokens with
+  an `aud` claim must include `WLANPI_MCP_RESOURCE_URL`; legacy `getjwt`
+  tokens without `aud` are accepted while
+  `WLANPI_MCP_ACCEPT_LEGACY_TOKENS=true` (phase-1 default). When wlanpi-core
+  is unreachable during validation, the middleware answers 503 (not 401).
+- For valid requests, the middleware sets `current_token`, `current_request`,
+  and `current_auth_state` (`TokenAuthState`) in `auth/token_context.py`, and
   concurrent requests with different tokens stay isolated
   (`tests/test_server.py`). The middleware is pure ASGI, not
   `BaseHTTPMiddleware`, so the downstream app runs in the same task and sees
-  the contextvar.
-- The server never verifies, refreshes, caches or retries a token. A 401 from
-  wlanpi-core reaches the client as a tool error, including when the token
-  expires mid-session; tool calls keep failing until the client reconnects
-  with a new token. Stdio mode has no HTTP headers, so `WLANPI_CORE_TOKEN`
-  from the config or environment is the token there.
+  the contextvars.
+- If wlanpi-core returns 401 mid-request during a tool or resource call,
+  `CoreClient` marks `current_auth_state` invalid and evicts the cache entry,
+  and the middleware's ASGI `send` wrapper converts the pending 200 JSON-RPC
+  response into HTTP 401 with `WWW-Authenticate: Bearer error="invalid_token",
+  resource_metadata="..."` (`json_response=True`).
+- `CoreClient` never reads stored OAuth credentials and never retries on 401
+  in HTTP daemon mode. In stdio mode (no HTTP headers), token precedence is
+  inbound request contextvar (HTTP mode) > stored OAuth credentials from
+  `wlanpi-mcp login` (`wlanpi_mcp/oauth/`, `$XDG_CONFIG_HOME/wlanpi-mcp/credentials.json`,
+  `0700`/`0600` via `mkstemp` and atomic replace) > `WLANPI_CORE_TOKEN`. For
+  stored stdio OAuth credentials only, `CoreClient` refreshes proactively when
+  fewer than 60 s remain and refreshes and retries at most once on 401.
+- `BearerTokenMiddleware` exempts only exact RFC 9728 protected resource
+  metadata paths (`PUBLIC_METADATA_PATHS`:
+  `/.well-known/oauth-protected-resource` and
+  `/.well-known/oauth-protected-resource/mcp`) and one-time ticket prefixes
+  (`TICKET_PATH_PREFIXES`).
 - The daemon transport is stateless streamable HTTP on `/mcp`, set in
   `create_http_app()` in `server.py`, the one place for transport settings.
   Every `POST /mcp` is a complete exchange, so a client that reconnects after
   a restart cannot strand a session. Do not add a session-holding transport
   without proving the per-token binding: the middleware publishes a
   `sha256(token)` principal on `scope["user"]` for that case.
-- The capture WebSocket sends the token as the first message
+- The capture WebSocket uses the same token precedence via
+  `CoreClient.current_token()` and sends the token as the first message
   (`{"command":"auth","token":...}`). Never put the token in the WebSocket URL.
 
 ## Download tickets
@@ -149,9 +171,9 @@ HTTP transport is how systemd runs the daemon (`debian/wlanpi-mcp.service`).
 ## Deployment
 
 The Debian package (`debian/`) is built with dh-virtualenv into
-`/opt/wlanpi-mcp`, depends on `wlanpi-core`, and runs as the `wlanpi` user
-through `debian/wlanpi-mcp.service` (streamable HTTP, config from
-`/etc/wlanpi-mcp/config.env`, example in
+`/opt/wlanpi-mcp`, depends on `wlanpi-core`, and runs as the dedicated
+`wlanpi-mcp` system user through `debian/wlanpi-mcp.service` (streamable HTTP,
+config from `/etc/wlanpi-mcp/config.env`, example in
 `install/etc/wlanpi-mcp/config.env.example`).
 
 ## Branch and PR rules
