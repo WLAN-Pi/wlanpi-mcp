@@ -4,7 +4,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
-from wlanpi_mcp.client.core_client import CoreClient
+from wlanpi_mcp.client.core_client import CoreClient, path_segment
 from wlanpi_mcp.tools import hints
 
 
@@ -25,9 +25,9 @@ def register(mcp: MCPServer, client: CoreClient) -> None:
         """
         iface = interface or "all"
         if vlan_id is not None:
-            path = f"/api/v1/network/ethernet/{iface}/vlan/{vlan_id}"
+            path = f"/api/v1/network/ethernet/{path_segment(iface)}/vlan/{vlan_id}"
         else:
-            path = f"/api/v1/network/ethernet/{iface}/vlan"
+            path = f"/api/v1/network/ethernet/{path_segment(iface)}/vlan"
         return await client.get(path)
 
     @mcp.tool(annotations=hints.ADDITIVE)
@@ -53,7 +53,7 @@ def register(mcp: MCPServer, client: CoreClient) -> None:
         """
         body = addresses or []
         return await client.post(
-            f"/api/v1/network/ethernet/{interface}/vlan/{vlan_id}",
+            f"/api/v1/network/ethernet/{path_segment(interface)}/vlan/{vlan_id}",
             json=body,
         )
 
@@ -72,6 +72,6 @@ def register(mcp: MCPServer, client: CoreClient) -> None:
             allow_missing: If True, don't error if the VLAN doesn't exist
         """
         return await client.delete(
-            f"/api/v1/network/ethernet/{interface}/vlan/{vlan_id}",
+            f"/api/v1/network/ethernet/{path_segment(interface)}/vlan/{vlan_id}",
             params={"allow_missing": allow_missing},
         )

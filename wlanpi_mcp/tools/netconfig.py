@@ -4,7 +4,7 @@ from typing import Any, NotRequired, TypedDict
 
 from mcp.server.mcpserver import MCPServer
 
-from wlanpi_mcp.client.core_client import CoreClient
+from wlanpi_mcp.client.core_client import CoreClient, path_segment
 from wlanpi_mcp.tools import hints
 
 
@@ -62,7 +62,7 @@ def register(mcp: MCPServer, client: CoreClient) -> None:
         Args:
             id: Configuration profile ID (use list_network_configs to see available IDs)
         """
-        return await client.get(f"/api/v1/network/config/{id}")
+        return await client.get(f"/api/v1/network/config/{path_segment(id)}")
 
     @mcp.tool(annotations=hints.ADDITIVE)
     async def create_network_config(config: NetConfig) -> dict[str, Any]:
@@ -110,7 +110,9 @@ def register(mcp: MCPServer, client: CoreClient) -> None:
             id: Configuration profile ID to update
             config_update: {namespaces?, roots?}; each a list of entries
         """
-        return await client.patch(f"/api/v1/network/config/{id}", json=config_update)
+        return await client.patch(
+            f"/api/v1/network/config/{path_segment(id)}", json=config_update
+        )
 
     @mcp.tool(annotations=hints.DESTRUCTIVE)
     async def activate_network_config(
@@ -149,7 +151,7 @@ def register(mcp: MCPServer, client: CoreClient) -> None:
             override_active: Tear down the active profile first; only after the user confirms
         """
         return await client.post(
-            f"/api/v1/network/config/activate/{id}",
+            f"/api/v1/network/config/activate/{path_segment(id)}",
             params={"override_active": override_active},
         )
 
@@ -171,7 +173,7 @@ def register(mcp: MCPServer, client: CoreClient) -> None:
             override_active: Deactivate even if this profile is not the active one
         """
         return await client.post(
-            f"/api/v1/network/config/deactivate/{id}",
+            f"/api/v1/network/config/deactivate/{path_segment(id)}",
             params={"override_active": override_active},
         )
 
@@ -188,7 +190,7 @@ def register(mcp: MCPServer, client: CoreClient) -> None:
             force: Deactivate and delete the profile even if it is active
         """
         return await client.delete(
-            f"/api/v1/network/config/{id}",
+            f"/api/v1/network/config/{path_segment(id)}",
             params={"force": force},
         )
 
