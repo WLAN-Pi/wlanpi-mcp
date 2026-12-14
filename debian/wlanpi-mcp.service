@@ -5,8 +5,8 @@ After=network.target wlanpi-core.service nginx.service
 
 [Service]
 Type=simple
-User=wlanpi
-Group=wlanpi
+User=wlanpi-mcp
+Group=wlanpi-mcp
 EnvironmentFile=/etc/wlanpi-mcp/config.env
 # Never write bytecode: at runtime Python creates __pycache__/*.pyc under the
 # installed package, which dpkg does not own, so 'apt purge' cannot remove it

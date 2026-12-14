@@ -19,7 +19,7 @@ Install the Debian package (depends on `wlanpi-core`):
 sudo apt install ./wlanpi-mcp_*.deb
 ```
 
-This installs to `/opt/wlanpi-mcp`, enables the `wlanpi-mcp` systemd service (streamable HTTP, fronted by nginx with TLS on 8767), and reads configuration from `/etc/wlanpi-mcp/config.env` (see `install/etc/wlanpi-mcp/config.env.example`).
+This installs to `/opt/wlanpi-mcp`, enables the `wlanpi-mcp` systemd service (running as the dedicated `wlanpi-mcp` system user, streamable HTTP fronted by nginx with TLS on 8767), creates `/etc/wlanpi-mcp/config.env` (`root:wlanpi-mcp`, mode `0640`; see `install/etc/wlanpi-mcp/config.env.example`), and sets up `/tmp/wlanpi-mcp` (`wlanpi-mcp:wlanpi-mcp`, mode `0750`) for file-backed captures.
 
 To build the package from source: `dpkg-buildpackage -us -uc`.
 
@@ -69,7 +69,10 @@ Upgrading from a release that served `/sse`? Remove the old entry (`claude mcp r
 
 ### Claude Code running on the WLAN Pi itself (stdio)
 
-If Claude Code runs on the device, you can skip the HTTP hop and launch the server over stdio. There are no HTTP headers in stdio mode, so the token comes from the `WLANPI_CORE_TOKEN` environment variable instead:
+If Claude Code runs on the device, you can skip the HTTP hop and launch the server over stdio. Stdio runs as the invoking user (for example `wlanpi`), not the `wlanpi-mcp` service user:
+
+- Because `/etc/wlanpi-mcp/config.env` is mode `0640` (`root:wlanpi-mcp`), `wlanpi-mcp` logs one info message when it cannot read that file and continues with defaults and environment variables. Pass `WLANPI_CORE_TOKEN` (and any other overrides) via `--env` or your shell environment.
+- Because `/tmp/wlanpi-mcp` is mode `0750` (`wlanpi-mcp:wlanpi-mcp`), file-backed captures in stdio mode fall back to a per-user directory (`$XDG_RUNTIME_DIR/wlanpi-mcp/captures` when available, otherwise `/tmp/wlanpi-mcp-<uid>/captures`). Set `PCAP_CAPTURE_DIR` to override this path. Captures written in stdio mode are readable by `fetch_pcap_file` and `list_pcap_files` in that stdio process, but are not served by the HTTP daemon's `/pcap/` download tickets (those tickets live in memory inside the HTTP daemon).
 
 ```bash
 claude mcp add wlanpi \
@@ -119,7 +122,7 @@ Restart Claude Desktop after editing the file. The WLAN Pi tools appear under th
 
 ## Configuration
 
-Settings load from the environment or `/etc/wlanpi-mcp/config.env`:
+Settings load from the environment or `/etc/wlanpi-mcp/config.env` (owned by `root:wlanpi-mcp`, mode `0640`). If `/etc/wlanpi-mcp/config.env` exists but is unreadable by the invoking user (such as a CLI or stdio session), `wlanpi-mcp` logs one info message and continues with environment variables and defaults:
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -128,6 +131,7 @@ Settings load from the environment or `/etc/wlanpi-mcp/config.env`:
 | `WLANPI_CORE_TOKEN` | *(empty)* | Fallback JWT for **stdio mode only**; leave empty in daemon mode |
 | `WLANPI_MCP_HOST` | `127.0.0.1` | Daemon bind host (loopback-only; nginx fronts the public 8767) |
 | `WLANPI_MCP_PORT` | `8768` | Daemon bind port (loopback-only upstream) |
+| `PCAP_CAPTURE_DIR` | `/tmp/wlanpi-mcp/captures` | Managed directory for file-backed captures; falls back to a per-user directory if the default is not writable, or always uses the value set here |
 | `ALLOW_POWER_CONTROL` | `true` | Set `false` to disable the `reboot_device`/`shutdown_device` tools |
 | `LOG_LEVEL` | `INFO` | Logging level |
 

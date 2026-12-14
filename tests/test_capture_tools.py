@@ -836,3 +836,40 @@ def test_connect_capture_ssl_matches_url_scheme(monkeypatch):
             assert isinstance(captured["ssl"], ssl.SSLContext)
         else:
             assert captured["ssl"] is None
+
+
+def test_capture_token_source_precedence_via_current_token(tmp_path):
+    import time
+
+    from wlanpi_mcp.auth.token_context import current_token
+    from wlanpi_mcp.client.core_client import CoreClient
+    from wlanpi_mcp.oauth import CredentialStore, StoredCredentials
+
+    store = CredentialStore(tmp_path / "credentials.json")
+    settings = Settings(
+        WLANPI_CORE_URL="https://wlanpi-9be.local:31415",
+        WLANPI_CORE_TOKEN="static.capture.token",
+        _env_file=None,
+    )
+    core = CoreClient(settings, credential_store=store)
+
+    # Fallback: WLANPI_CORE_TOKEN.
+    assert core.current_token() == "static.capture.token"
+
+    # Stored OAuth credentials override WLANPI_CORE_TOKEN.
+    store.save(
+        StoredCredentials(
+            issuer="https://wlanpi-9be.local",
+            access_token="oauth.capture.token",
+            refresh_token="rt-1",
+            expires_at=time.time() + 3600,
+        )
+    )
+    assert core.current_token() == "oauth.capture.token"
+
+    # HTTP request contextvar overrides stored OAuth credentials.
+    tok = current_token.set("http.capture.token")
+    try:
+        assert core.current_token() == "http.capture.token"
+    finally:
+        current_token.reset(tok)
