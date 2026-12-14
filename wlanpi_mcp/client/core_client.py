@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 import ssl
 from pathlib import Path
 from typing import Any, Optional
@@ -15,6 +16,8 @@ from wlanpi_mcp.config import Settings
 log = logging.getLogger(__name__)
 
 _client: Optional["CoreClient"] = None
+
+_PATH_SEGMENT_RE = re.compile(r"[A-Za-z0-9_.-]+")
 
 #: Cap on a non-JSON error body quoted back (e.g. an nginx HTML error page).
 _MAX_TEXT_DETAIL = 500
@@ -73,6 +76,20 @@ def _error_detail(response: httpx.Response) -> Any:
     if isinstance(body, dict) and "detail" in body:
         return body["detail"]
     return body
+
+
+def path_segment(value: str) -> str:
+    """
+    Return value for use as one wlanpi-core URL path segment.
+
+    Interface names and config IDs use only letters, digits, '_', '.' and
+    '-'. Any other character, or a '.' or '..' segment that httpx would
+    collapse, could send the request to a different core route, so the value
+    is refused before any request is sent.
+    """
+    if value in (".", "..") or not _PATH_SEGMENT_RE.fullmatch(value):
+        raise ToolError(f"invalid name: {value!r}")
+    return value
 
 
 def get_client() -> "CoreClient":
